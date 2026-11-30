@@ -45,3 +45,5 @@ python tests/browser-smoke.py https://cast.thanejoss.com
 ```
 
 也可在 GitHub Actions 中手动运行「线上投屏验收」。这个工作流使用 Windows 和 Linux 托管 runner 自带的 Chrome 访问生产域名，只共享自动生成的测试动画。
+
+若网页能打开、发送端却一直提示无法建立媒体连接，请检查网络是否允许浏览器连接 Cloudflare Realtime SFU。本版使用 STUN 与 SFU 直连。要求所有 WebRTC 流量经专用 TURN 中继的网络可能无法建立媒体连接。
