@@ -65,7 +65,64 @@ async def fill_password(field, password):
         raise RuntimeError("Could not fill the viewing password field") from None
 
 
-async def run(url, mode):
+async def check_startup(browser, url):
+    # The landing page and recovery link must remain usable when the interactive
+    # bundle cannot start. Exercise retry against a new document and a real API.
+    context = await browser.new_context()
+    try:
+        page = await context.new_page()
+        await page.goto(url)
+        await page.locator('html[data-app-ready="true"] #home-view').wait_for()
+        for role in ("send", "receive"):
+            assert await page.locator(f'#home-view a[href="#{role}"]').is_visible()
+        await page.goto(url.rstrip("/") + "/#send")
+        await page.reload()
+        await page.locator("#room-name").fill("启动验收")
+        assert await page.locator("#preview-name").inner_text() == "启动验收"
+
+        await page.route("**/app.js*", lambda route: route.abort("failed"))
+        await page.goto(url.rstrip("/") + "/#receive")
+        await page.reload()
+        await page.locator("#startup-feedback.failed").wait_for()
+        assert await page.locator('#home-view a[href="#receive"]').is_visible()
+        await page.get_by_role("button", name="使用指南").click()
+        await page.get_by_role("button", name="关闭指南").click()
+        await page.unroute("**/app.js*")
+        await page.locator("#startup-retry").click()
+        await page.locator('html[data-app-ready="true"] #active-view #refresh').wait_for()
+        async with page.expect_response(lambda r: urlparse(r.url).path == "/api/channels") as refresh:
+            await page.locator("#refresh").click()
+        assert (await refresh.value).status == 200
+
+        # If the recovery script itself was lost, the HTML retry form still
+        # opens a new document after network access is restored.
+        await context.route("**/startup.js*", lambda route: route.abort("failed"))
+        await page.goto(url.rstrip("/") + "/#send")
+        await page.reload()
+        await page.locator("#startup-retry").wait_for()
+        assert await page.locator('#home-view a[href="#receive"]').is_visible()
+        await context.unroute("**/startup.js*")
+        async with context.expect_page() as reopened:
+            await page.locator("#startup-retry").click()
+        recovered = await reopened.value
+        await recovered.locator("#room-name").fill("恢复验收")
+        assert await recovered.locator("#preview-name").inner_text() == "恢复验收"
+    finally:
+        await context.close()
+
+    context = await browser.new_context(java_script_enabled=False)
+    try:
+        page = await context.new_page()
+        await page.goto(url)
+        await page.locator("#home-view noscript p").wait_for()
+        await page.locator('#home-view a[href="#send"]').click()
+        await page.locator("#startup-retry").wait_for()
+        assert await page.locator('#home-view a[href="#receive"]').is_visible()
+    finally:
+        await context.close()
+
+
+async def run(url, mode, startup_only=False):
     executable = os.getenv("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
     if not executable and os.name == "nt":
         for directory in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
@@ -81,6 +138,11 @@ async def run(url, mode):
             "--auto-select-tab-capture-source-by-title=" + SOURCE_TITLE,
             "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
         ])
+        await check_startup(browser, url)
+        if startup_only:
+            await browser.close()
+            print("Startup, direct links, retry and JavaScript-disabled landing passed.")
+            return
         sender_context = await browser.new_context(viewport={"width": 1024, "height": 640})
         await sender_context.add_init_script(OBSERVE_CONNECTIONS)
         source = await sender_context.new_page()
@@ -160,5 +222,6 @@ if __name__ == "__main__":
     parser.add_argument("url", help="Cast site to test")
     parser.add_argument("--mode", choices=["generated", "custom"],
                         default="custom" if os.name == "nt" else "generated")
+    parser.add_argument("--startup-only", action="store_true", help="Check landing, role links and recovery without starting a cast")
     args = parser.parse_args()
-    asyncio.run(run(args.url, args.mode))
+    asyncio.run(run(args.url, args.mode, args.startup_only))

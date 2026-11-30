@@ -1,6 +1,6 @@
 # 映渡
 
-用 Windows Chrome 共享屏幕、窗口或标签页，在另一台电脑的 Chrome 或 Edge 中凭口令全屏观看。发送端上传一路 WebRTC 媒体，Cloudflare Realtime SFU 为每个接收端转发。双方可以使用不同网络。
+用 Windows Chrome 共享屏幕、窗口或标签页，在另一台电脑或安卓平板上凭口令观看。发送端上传一路 WebRTC 媒体，Cloudflare Realtime SFU 为每个接收端转发。双方可以使用不同网络。
 
 **访问 [cast.thanejoss.com](https://cast.thanejoss.com)**
 
@@ -30,7 +30,7 @@ npm run build
 
 ## 架构与发布
 
-- `public/` 包含浏览器界面、屏幕采集与 WebRTC 协商。媒体直接通过 WebRTC 传入 SFU，再转发给已获准的接收端。
+- `public/index.html` 直接提供首页和角色入口。`app.js` 与 `src/client/media.js` 由 Vite 打包为兼容 Chromium 75 的浏览器脚本，供安卓 WebView 接收端使用。媒体直接通过 WebRTC 传入 SFU，再转发给已获准的接收端。
 - `src/server/` 校验口令和会话权限、代办 SFU 信令。每个通道有独立的 Room Durable Object，Directory 维护已上线通道的目录。网站不录制或保存媒体。
 - `SFU_APP_ID` 和 `SFU_APP_SECRET` 作为 Worker secrets 配置。测试使用独立凭据，运行日志和仓库中不应出现观看口令、会话令牌或服务密钥。
 - 功能分支通过中文 PR 合入 `main`。GitHub Actions 调用 [ThaneJoss/github-ci](https://github.com/ThaneJoss/github-ci) 运行测试和生产构建。生产发布由维护者控制。在已授权的 Cloudflare 环境中运行 `npm ci && npm test && npm run build`，再执行 `npm run deploy` 上传刚验证的构建产物。如果在 Workers 控制台连接 GitHub，选择 `main`，使用相同的构建、部署命令。
@@ -44,6 +44,6 @@ python -m pip install playwright
 python tests/browser-smoke.py https://cast.thanejoss.com
 ```
 
-也可在 GitHub Actions 中手动运行「线上投屏验收」。这个工作流使用 Windows 和 Linux 托管 runner 自带的 Chrome 访问生产域名，只共享自动生成的测试动画。
+也可在 GitHub Actions 中手动运行「线上投屏验收」。此工作流在 Windows 和 Linux 的 Chrome 上共享测试动画，另用固定版本的 Chromium 75 打开生产首页及两种角色入口，验证接收端能加载在线通道。
 
 若网页能打开、发送端却一直提示无法建立媒体连接，请检查网络是否允许浏览器连接 Cloudflare Realtime SFU。本版使用 STUN 与 SFU 直连。要求所有 WebRTC 流量经专用 TURN 中继的网络可能无法建立媒体连接。

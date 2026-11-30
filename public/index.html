@@ -8,7 +8,7 @@
   <title>映渡 · 网页投屏</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
-  <script type="module" src="/app.js"></script>
+  <script data-cfasync="false" defer src="/startup.js"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
@@ -36,8 +36,38 @@
       <button class="guide-open" type="button"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg>使用指南</button>
     </div>
   </header>
-  <main id="app"></main>
-  <noscript>请在浏览器中启用 JavaScript 后打开映渡。</noscript>
+  <main id="app">
+    <div id="home-view">
+      <h1 tabindex="-1">浏览器投屏</h1>
+      <p class="intro">分享这台设备的屏幕，或加入一个正在投屏的通道。</p>
+      <div class="choices">
+        <a class="role-card send" href="#send">
+          <div class="art" aria-hidden="true"><div class="illustration">
+            <span class="base"></span><span class="device"><span class="screen"><i></i></span></span>
+            <span class="float-icon"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></span></div></div>
+          <div class="card-body"><h2>发送端</h2><p>选择要共享的屏幕、窗口或标签页。</p>
+            <div class="card-footer">发送屏幕<span class="arrow-disc"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></span></div></div>
+        </a>
+        <a class="role-card receive" href="#receive">
+          <div class="art" aria-hidden="true"><div class="illustration">
+            <span class="stand"></span><span class="device"><span class="screen"><i></i></span></span>
+            <span class="float-icon"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></span></div></div>
+          <div class="card-body"><h2>接收端</h2><p>查找在线通道，输入密码后全屏观看。</p>
+            <div class="card-footer">接收投屏<span class="arrow-disc"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></span></div></div>
+        </a>
+      </div>
+      <p class="hint"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>观看需要通道密码，结束共享后通道即关闭。</p>
+      <noscript><p class="notice">请先在浏览器中启用 JavaScript，再重新加载页面以发送或接收投屏。</p></noscript>
+      <span id="send" class="role-target" hidden></span><span id="receive" class="role-target" hidden></span>
+      <div id="startup-feedback" class="startup-feedback" role="status">
+        <p id="startup-message">如果所选入口没有打开，请重新加载页面。</p>
+        <form id="retry-form" method="get" target="_blank" rel="noopener">
+          <button id="startup-retry" class="action secondary" type="submit">重新加载</button>
+        </form>
+      </div>
+    </div>
+    <div id="active-view" hidden></div>
+  </main>
   <dialog id="guide" aria-labelledby="guide-title">
     <div class="dialog-heading"><h2 id="guide-title">使用指南</h2><button class="icon-button" id="close-guide" aria-label="关闭指南"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
     <h3>怎样分享屏幕？</h3>

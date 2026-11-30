@@ -1,19 +1,11 @@
-import { captureScreen, listRooms, publishScreen, watchRoom } from "./media.js";
+import { captureScreen, listRooms, publishScreen, watchRoom } from "./src/client/media.js";
 
-const app = document.getElementById("app");
-const guide = document.getElementById("guide");
+const app = document.getElementById("active-view");
+const landing = document.getElementById("home-view");
 let currentView;
 
 function icon(name) {
   return `<svg class="icon" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
-}
-
-function illustration(role) {
-  const base = role === "send" ? "base" : "stand";
-  const direction = role === "send" ? "up" : "down";
-  return `<div class="art" aria-hidden="true"><div class="illustration">
-    <span class="${base}"></span><span class="device"><span class="screen"><i></i></span></span>
-    <span class="float-icon">${icon(direction)}</span></div></div>`;
 }
 
 function startView() {
@@ -25,22 +17,17 @@ function startView() {
 function home() {
   startView();
   document.title = "映渡 · 网页投屏";
-  app.innerHTML = `<h1 tabindex="-1">浏览器投屏</h1>
-    <p class="intro">分享这台设备的屏幕，或加入一个正在投屏的通道。</p>
-    <div class="choices">
-      <a class="role-card send" href="#send">${illustration("send")}
-        <div class="card-body"><h2>发送端</h2><p>选择要共享的屏幕、窗口或标签页。</p>
-        <div class="card-footer">发送屏幕<span class="arrow-disc">${icon("arrow")}</span></div></div></a>
-      <a class="role-card receive" href="#receive">${illustration("receive")}
-        <div class="card-body"><h2>接收端</h2><p>查找在线通道，输入密码后全屏观看。</p>
-        <div class="card-footer">接收投屏<span class="arrow-disc">${icon("arrow")}</span></div></div></a>
-    </div><p class="hint">${icon("lock")}观看需要通道密码，结束共享后通道即关闭。</p>`;
+  app.hidden = true;
+  app.textContent = "";
+  landing.hidden = false;
 }
 
-function workspace(title, subtitle, panel) {
+function workspace(title, subtitle, panel, layout = "") {
   document.title = `${title} · 映渡`;
-  app.innerHTML = `<div class="workspace"><a class="back" href="#home">${icon("back")}返回首页</a>
+  app.innerHTML = `<div class="workspace ${layout}"><a class="back" href="#home">${icon("back")}返回首页</a>
     <h1 tabindex="-1">${title}</h1><p class="intro">${subtitle}</p>${panel}</div>`;
+  landing.hidden = true;
+  app.hidden = false;
 }
 
 function notice(container, message = "", error = false) {
@@ -118,7 +105,7 @@ function sender(message = "") {
         </label>
         <button id="start" class="action primary start-action" type="submit">${icon("up")}开始投屏${icon("arrow")}</button>
         <div class="notice" id="feedback" role="status" hidden></div>
-      </div></form>`);
+      </div></form>`, "sender-workspace");
   const form = app.querySelector(".setup-panel");
   const start = document.getElementById("start");
   const audio = document.getElementById("audio");
@@ -266,7 +253,7 @@ function renderRooms(list, channels) {
   const focusedRoom = document.activeElement?.dataset.roomId;
   const counts = new Map();
   for (const room of channels) counts.set(room.name, (counts.get(room.name) || 0) + 1);
-  list.replaceChildren();
+  list.textContent = "";
   for (const room of channels) {
     const row = document.createElement("button");
     row.type = "button";
@@ -352,14 +339,18 @@ function joinForm(room) {
     viewer.classList.remove("expanded", "quiet");
     full.querySelector("span").textContent = "进入全屏";
   }
-  document.addEventListener("keydown", event => {
+  function onKeyDown(event) {
     if (event.key === "Escape" && viewer.classList.contains("expanded")) exitExpanded();
-  }, { signal });
-  document.addEventListener("fullscreenchange", () => {
+  }
+  function onFullscreenChange() {
     full.querySelector("span").textContent = document.fullscreenElement === viewer ? "退出全屏" : "进入全屏";
     showControls();
-  }, { signal });
+  }
+  document.addEventListener("keydown", onKeyDown);
+  document.addEventListener("fullscreenchange", onFullscreenChange);
   signal.addEventListener("abort", () => {
+    document.removeEventListener("keydown", onKeyDown);
+    document.removeEventListener("fullscreenchange", onFullscreenChange);
     clearTimeout(quietTimer);
     video.srcObject = null;
   }, { once: true });
@@ -443,13 +434,13 @@ function navigate() {
   }
 }
 
-document.querySelector(".guide-open").onclick = () => guide.showModal();
-document.getElementById("close-guide").onclick = () => guide.close();
 window.addEventListener("hashchange", () => {
   navigate();
-  app.querySelector("h1").focus({ preventScroll: true });
+  const view = landing.hidden ? app : landing;
+  view.querySelector("h1").focus({ preventScroll: true });
   window.scrollTo(0, 0);
 });
 window.addEventListener("pagehide", () => currentView?.abort());
 window.addEventListener("pageshow", event => { if (event.persisted) navigate(); });
 navigate();
+document.documentElement.dataset.appReady = "true";
