@@ -1,0 +1,21 @@
+{
+  "name": "thanejoss-cast",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.22.0 <25"
+  },
+  "scripts": {
+    "dev": "cf dev",
+    "test": "node --test tests/*.test.js",
+    "build": "cf build --mode production && cf deploy --prebuilt --mode production --dry-run",
+    "deploy": "cf deploy --prebuilt --mode production"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.0-rc.7",
+    "cf": "1.0.0-rc.6",
+    "miniflare": "5.20261127.1-beta",
+    "vite": "8.4.0"
+  }
+}
