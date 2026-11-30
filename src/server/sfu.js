@@ -31,6 +31,7 @@ async function requestJson(url, secret, method, body, allowExpiredSession = fals
       redirect: "manual",
       signal: AbortSignal.timeout(9000),
     });
+    if (response.status >= 300 && response.status < 400) throw mediaError();
     data = await response.json();
   } catch {
     throw mediaError();
@@ -141,10 +142,7 @@ export async function closeTracks(env, sessionId, tracks) {
   const path = encodeURIComponent(sessionId);
   if (tracks == null) {
     // A timeout during allocation can leave the caller without assigned mids.
-    const session = await call(env, "GET", path, undefined, true);
-    if (!session || session.tracks === undefined) return;
-    if (!Array.isArray(session.tracks)) throw mediaError();
-    tracks = session.tracks.filter(t => t.status !== "inactive");
+    tracks = await remainingTracks(env, path);
   }
   if (!tracks.length) return;
   const mids = tracks.map(t => t.mid);
@@ -154,8 +152,23 @@ export async function closeTracks(env, sessionId, tracks) {
     tracks: mids.map(mid => ({ mid })), force: true,
   }, true);
   if (!result) return;
-  if (!Array.isArray(result.tracks) || !mids.every(mid => result.tracks.some(track =>
-    track?.mid === mid && (!track.errorCode || track.errorCode === "close_track_error")))) {
-    throw mediaError();
+  if (!Array.isArray(result.tracks)) throw mediaError();
+  const verify = new Set();
+  for (const mid of mids) {
+    const track = result.tracks.find(t => t?.mid === mid);
+    if (!track) throw mediaError();
+    if (track.errorCode === "close_track_error") verify.add(mid);
+    else if (track.errorCode) throw mediaError();
   }
+  if (verify.size) {
+    const remaining = await remainingTracks(env, path);
+    if (remaining.some(t => verify.has(t.mid))) throw mediaError();
+  }
+}
+
+async function remainingTracks(env, path) {
+  const session = await call(env, "GET", path, undefined, true);
+  if (!session || session.tracks === undefined) return [];
+  if (!Array.isArray(session.tracks) || !session.tracks.every(t => validMid(t?.mid))) throw mediaError();
+  return session.tracks.filter(t => t.status !== "inactive");
 }
