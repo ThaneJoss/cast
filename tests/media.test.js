@@ -2,11 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { listRooms, publishScreen, watchRoom } from "../src/client/media.js";
 
-function supplyBrowser(t, peer) {
+function supplyBrowser(t, peer, configured = () => {}) {
   const globals = {
     window: new EventTarget(),
-    RTCPeerConnection: class { constructor() { return peer; } },
-    MediaStream: class { getTracks() { return []; } },
+    RTCPeerConnection: class { constructor(configuration) { configured(configuration); return peer; } },
+    MediaStream: class {
+      tracks = [];
+      addTrack(track) { this.tracks.push(track); }
+      getTracks() { return this.tracks; }
+      getVideoTracks() { return this.tracks.filter(track => track.kind === "video"); }
+    },
   };
   for (const [key, value] of Object.entries(globals)) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -39,13 +44,13 @@ test("a cancelled join releases a late seat exactly once without applying its of
   await requested.promise;
   cancel.abort();
   window.dispatchEvent(new Event("pagehide"));
-  assert.equal(peer.close.mock.callCount(), 1);
+  assert.equal(peer.close.mock.callCount(), 0);
   allocation.resolve(Response.json({ token: "late-seat", sessionDescription: { type: "offer", sdp: "late" } }));
   await assert.rejects(viewing, { name: "AbortError" });
 
-  assert.deepEqual(calls.map(call => call.path), ["/api/ice", "/api/channels/channel-1/join", "/api/channels/channel-1/leave"]);
-  assert.deepEqual(JSON.parse(calls[1].init.body), { password: "12345678" });
-  assert.equal(calls[2].init.headers.Authorization, "Bearer late-seat");
+  assert.deepEqual(calls.map(call => call.path), ["/api/channels/channel-1/join", "/api/channels/channel-1/leave"]);
+  assert.deepEqual(JSON.parse(calls[0].init.body), { password: "12345678" });
+  assert.equal(calls[1].init.headers.Authorization, "Bearer late-seat");
   assert.equal(peer.setRemoteDescription.mock.callCount(), 0);
 });
 
@@ -54,7 +59,7 @@ async function startPublication(t, options = {}, iceOnly = false) {
     kind, readyState: "live", stop: t.mock.fn(),
   }));
   const stream = { getVideoTracks: () => [tracks[0]], getAudioTracks: () => [tracks[1]], getTracks: () => tracks };
-  const gathered = { type: "offer", sdp: "offer with candidates" };
+  const gathered = { type: "offer", sdp: "v=0\r\na=candidate:1 1 udp 1 192.0.2.1 5000 typ host\r\n" };
   const answer = { type: "answer", sdp: "negotiated answer" };
   const peer = Object.assign(new EventTarget(), {
     iceGatheringState: "complete", connectionState: "connected",
@@ -177,3 +182,175 @@ test("discovery cancels and times out with WebView 75's minimal AbortController 
   t.mock.timers.tick(15_000);
   await assert.rejects(timedOut, /服务响应超时/);
 });
+
+const hostCandidate = "a=candidate:1 1 udp 1 192.0.2.1 5000 typ host\r\n";
+const relayCandidate = "a=candidate:2 1 udp 2 192.0.2.2 8000 typ relay\r\n";
+const trialRelay = { urls: ["turns:turn.example:443?transport=tcp"], username: "temporary", credential: "secret" };
+
+function setupReceiver(t, { iceServers, badOffer = false, dtlsState, relayDelay = 0, heartbeatError, noStats = false } = {}) {
+  const gatherStarted = Promise.withResolvers();
+  const track = Object.assign(new EventTarget(), { kind: "video", stop: t.mock.fn() });
+  const configurations = [];
+  const peer = Object.assign(new EventTarget(), {
+    // This engine's aggregate state lags behind media that is already arriving.
+    connectionState: "connecting", iceConnectionState: "connected", iceGatheringState: "complete",
+    getReceivers: () => [{ transport: dtlsState ? { state: dtlsState } : undefined }],
+    getStats: async () => new Map([
+      ["dtls", { type: "transport", selectedCandidatePairId: "pair" }],
+      ["pair", { type: "candidate-pair", localCandidateId: "local" }],
+      ["local", { type: "local-candidate", candidateType: "relay", relayProtocol: "tls", address: "private.example" }],
+      ["video", { type: "inbound-rtp", mediaType: "video", bytesReceived: 123, framesDecoded: 1 }],
+    ]),
+    setRemoteDescription() {
+      if (badOffer) throw new DOMException("Unsupported format", "InvalidAccessError");
+      this.dispatchEvent(Object.assign(new Event("track"), { track }));
+    },
+    createAnswer: () => ({ type: "answer", sdp: "v=0\r\n" }),
+    setLocalDescription(answer) {
+      this.localDescription = { type: answer.type, sdp: answer.sdp + hostCandidate };
+      if (relayDelay) {
+        this.iceGatheringState = "gathering";
+        setTimeout(() => {
+          this.localDescription.sdp += relayCandidate;
+          this.iceGatheringState = "complete";
+          this.dispatchEvent(new Event("icegatheringstatechange"));
+        }, relayDelay);
+      }
+      gatherStarted.resolve();
+    },
+    close: t.mock.fn(),
+  });
+  if (noStats) delete peer.getStats;
+  supplyBrowser(t, peer, config => configurations.push(config));
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push({ operation: path.split("/").pop(), body: init.body && JSON.parse(init.body), headers: init.headers });
+    if (path.endsWith("/join")) return Response.json({
+      token: "seat", sessionDescription: { type: "offer", sdp: "private offer" }, iceServers,
+    });
+    if (path === "/api/ice") return Response.json({ iceServers: [] });
+    if (path.endsWith("/heartbeat") && heartbeatError) {
+      return Response.json({ error: "状态已改变", code: heartbeatError.code }, { status: heartbeatError.status });
+    }
+    return Response.json({ ok: true });
+  });
+  return { calls, configurations, peer, gatherStarted };
+}
+
+test("authorized TURN gathering includes a late relay and attaches video before signaling finishes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const iceServers = [trialRelay];
+  const { calls, configurations, gatherStarted } = setupReceiver(t, { iceServers, relayDelay: 4_500 });
+  const stages = [];
+  let earlyStream;
+  const pending = watchRoom("room", "password", {
+    onProgress: stage => stages.push(stage),
+    onStream: stream => { earlyStream = stream; },
+  });
+  await gatherStarted.promise;
+  await new Promise(setImmediate);
+  assert.equal(earlyStream.getVideoTracks().length, 1);
+  assert.deepEqual(configurations[0].iceServers, iceServers);
+  assert.deepEqual(calls.map(call => call.operation), ["join"]);
+  t.mock.timers.tick(3_000);
+  await new Promise(setImmediate);
+  assert.equal(calls.some(call => call.operation === "answer"), false);
+  t.mock.timers.tick(1_500);
+  const session = await pending;
+  try {
+    assert.equal(session.stream, earlyStream);
+    assert.deepEqual(stages, ["authorizing", "negotiating", "gathering", "connecting", "waiting-video"]);
+    assert.ok(calls.find(call => call.operation === "answer").body.sessionDescription.sdp.includes(relayCandidate));
+    session.reportFirstFrame();
+    session.reportFirstFrame();
+    session.reportFullscreen();
+    session.reportFullscreen();
+    session.reportNeedsPlay();
+    session.reportNeedsPlay();
+    await new Promise(setImmediate);
+    const reports = calls.filter(call => call.operation === "playback");
+    assert.deepEqual(reports.map(call => call.body.event), ["transport", "first-frame", "fullscreen", "needs-play"]);
+    assert.equal(reports[1].headers.Authorization, "Bearer seat");
+    assert.deepEqual(reports[1].body, { event: "first-frame", step: "play", ice: "connected", connection: "connecting",
+      candidate: "relay", relayProtocol: "tls", received: true, decoded: true });
+  } finally {
+    await session.stop();
+  }
+});
+
+test("an incompatible offer returns a localized failure and releases the accepted seat", async (t) => {
+  const { calls } = setupReceiver(t, { badOffer: true });
+  await assert.rejects(watchRoom("room", "password"), /视频格式或连接描述/);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.map(call => call.operation), ["join", "ice", "playback", "leave"]);
+  const failure = calls.find(call => call.operation === "playback").body;
+  assert.equal(failure.event, "failure");
+  assert.equal(failure.step, "offer");
+});
+
+test("an unreachable relay can fall back to a gathered direct route", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { calls, gatherStarted } = setupReceiver(t, { iceServers: [trialRelay], relayDelay: 60_000 });
+  const watching = watchRoom("room", "password");
+  await gatherStarted.promise;
+  await new Promise(setImmediate);
+  t.mock.timers.tick(10_000);
+  const session = await watching;
+  assert.ok(calls.find(call => call.operation === "answer").body.sessionDescription.sdp.endsWith(hostCandidate));
+  session.reportNoFrame();
+  session.reportNoFrame();
+  await new Promise(setImmediate);
+  assert.equal(calls.filter(call => call.body?.event === "no-frame").length, 1);
+  await session.stop();
+});
+
+test("received RTP counters do not override a failed DTLS transport", async (t) => {
+  const { calls } = setupReceiver(t, { iceServers: [], dtlsState: "failed" });
+  let reporters;
+  await assert.rejects(watchRoom("room", "password", {
+    onAuthorized: authorized => { reporters = authorized; },
+    onStream: () => reporters.reportFirstFrame(),
+  }), /媒体安全连接未能建立/);
+  await new Promise(setImmediate);
+  const reports = calls.filter(call => call.operation === "playback");
+  assert.deepEqual(reports.map(call => call.body.event), ["first-frame", "failure"]);
+  assert.equal(reports[1].body.step, "connect");
+});
+
+test("an authorized viewer can report real fullscreen and prove playback before transport state catches up", async (t) => {
+  const { calls } = setupReceiver(t, { iceServers: [], noStats: true });
+  let reporters;
+  const session = await watchRoom("room", "password", {
+    onAuthorized: authorized => {
+      reporters = authorized;
+      assert.deepEqual(Object.keys(reporters).sort(), ["reportFirstFrame", "reportFullscreen", "reportNeedsPlay", "reportNoFrame"]);
+      reporters.reportFullscreen();
+    },
+    onStream: () => reporters.reportFirstFrame(),
+  });
+  try {
+    assert.equal(session.reportFirstFrame, reporters.reportFirstFrame);
+    session.reportFirstFrame();
+    await new Promise(setImmediate);
+    const reports = calls.filter(call => call.operation === "playback").map(call => call.body);
+    assert.deepEqual(reports.map(({ event, step }) => [event, step]), [
+      ["fullscreen", "configure"], ["first-frame", "offer"], ["transport", "connect"],
+    ]);
+  } finally {
+    await session.stop();
+  }
+});
+
+for (const [status, code, reason] of [[404, "CHANNEL_GONE", "channel_closed"], [401, "INVALID_TOKEN", "seat_expired"]]) {
+  test(`a heartbeat ${code} reports ${reason} to the viewer`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    setupReceiver(t, { iceServers: [], heartbeatError: { status, code } });
+    const onEnd = t.mock.fn();
+    const session = await watchRoom("room", "password", { onEnd });
+    t.mock.timers.tick(8_000);
+    await new Promise(setImmediate);
+    assert.equal(onEnd.mock.callCount(), 1);
+    assert.equal(onEnd.mock.calls[0].arguments[1], reason);
+    await session.stop();
+  });
+}

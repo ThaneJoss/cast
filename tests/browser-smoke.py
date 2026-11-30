@@ -7,6 +7,7 @@ CHROME_BIN can point to an installed Chrome or Chromium executable. Each run
 creates one temporary channel and uses a generated tab as its only capture source.
 Windows exercises a custom channel name and password; other platforms exercise
 automatic generation. Use --mode custom or --mode generated to select either flow.
+Pass --verify-relay to restrict the second receiver to TURN over TLS on port 443.
 """
 import argparse
 import asyncio
@@ -26,6 +27,13 @@ SOURCE_HTML = """<!doctype html><title>Cast smoke test animation</title>
 @keyframes color{0%{background:#ed3822}50%{background:#269c43}}</style>
 <h1>Cast media test</h1>"""
 OBSERVE_CONNECTIONS = """window.castTestPeers = [];
+window.castTestFullscreenFrames = [];
+const nativeFullscreen = Element.prototype.requestFullscreen;
+Element.prototype.requestFullscreen = function (...args) {
+  const video = this.querySelector("video");
+  window.castTestFullscreenFrames.push({ width: video?.videoWidth, ready: video?.readyState });
+  return nativeFullscreen.apply(this, args);
+};
 window.RTCPeerConnection = class extends RTCPeerConnection {
   constructor(...args) { super(...args); window.castTestPeers.push(this); }
 };"""
@@ -66,9 +74,8 @@ async def fill_password(field, password):
 
 
 async def check_fullscreen_password_retry(viewer):
-    # Some older WebViews leave both the native fullscreen layer and its exit
-    # promise pending. Keep the second viewer on the unmodified browser APIs.
-    await viewer.evaluate("() => { document.exitFullscreen = () => new Promise(() => {}); }")
+    # An empty native fullscreen layer can strand an Android WebView. Hold the
+    # real authorization request so the in-page progress can be inspected.
     release_join = asyncio.Event()
 
     async def hold_join(route):
@@ -80,15 +87,22 @@ async def check_fullscreen_password_retry(viewer):
         await fill_password(viewer.locator("#password"), "wrong!")
         async with viewer.expect_response(lambda r: urlparse(r.url).path.endswith("/join")) as denied:
             await viewer.get_by_role("button", name="全屏观看").click()
-            await viewer.wait_for_function("Boolean(document.fullscreenElement)", timeout=5000)
+            await viewer.locator('#connection-status[data-stage="authorizing"]').wait_for(timeout=5000)
+            assert await viewer.locator("#leave").is_visible()
+            assert await viewer.evaluate("""() => {
+                const rect = document.querySelector('#viewer').getBoundingClientRect();
+                return rect.top === 0 && rect.left === 0 && rect.width >= innerWidth &&
+                    rect.height >= innerHeight && !document.fullscreenElement;
+            }""")
             release_join.set()
         assert (await denied.value).status == 403, "Expected the server to reject the wrong password"
-        await viewer.locator("#feedback.error").wait_for(timeout=5000)
+        feedback = viewer.locator("#feedback.error")
+        await feedback.wait_for(timeout=5000)
+        assert await feedback.evaluate("el => el.getBoundingClientRect().top >= 0 && el.getBoundingClientRect().bottom <= innerHeight")
         assert await viewer.locator("#password").is_editable()
-        assert not await viewer.evaluate("document.querySelector('video').srcObject")
+        assert await viewer.evaluate("!document.querySelector('video').srcObject && !window.castTestFullscreenFrames.length")
     finally:
         release_join.set()
-        await viewer.evaluate("delete document.exitFullscreen")
 
 
 async def check_startup(browser, url):
@@ -148,7 +162,7 @@ async def check_startup(browser, url):
         await context.close()
 
 
-async def run(url, mode, startup_only=False):
+async def run(url, mode, startup_only=False, verify_relay=False):
     executable = os.getenv("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
     if not executable and os.name == "nt":
         for directory in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
@@ -208,7 +222,11 @@ async def run(url, mode, startup_only=False):
                 assert re.fullmatch(r"[0-9]{8}", password), "Expected an eight-digit generated password"
             for index in range(2):
                 context = await browser.new_context()
-                await context.add_init_script(OBSERVE_CONNECTIONS)
+                restrict_relay = verify_relay and index == 1
+                receiver_script = OBSERVE_CONNECTIONS
+                if restrict_relay:
+                    receiver_script += "\n" + Path(__file__).with_name("relay-check.js").read_text(encoding="utf-8")
+                await context.add_init_script(receiver_script)
                 viewer = await context.new_page()
                 viewers.append(viewer)
                 await viewer.goto(url)
@@ -216,15 +234,46 @@ async def run(url, mode, startup_only=False):
                 await viewer.get_by_role("button", name=room, exact=False).click()
                 if index == 0:
                     await check_fullscreen_password_retry(viewer)
+                if index == 1:
+                    # Force a valid connection to outlive Chrome's transient
+                    # activation, then use the same fullscreen control as a user.
+                    async def slow_join(route):
+                        await asyncio.sleep(6)
+                        await route.continue_()
+                    await viewer.route("**/api/channels/*/join", slow_join, times=1)
                 await fill_password(viewer.locator("#password"), password)
                 await viewer.get_by_role("button", name="全屏观看").click()
-                async with asyncio.timeout(55):
-                    while not await viewer.evaluate("document.querySelector('video')?.videoWidth > 0"):
-                        await asyncio.sleep(0.15)
+                await viewer.wait_for_function("""() => {
+                  const video = document.querySelector('video');
+                  return video?.videoWidth > 0 && video.readyState >= 2 &&
+                    !document.querySelector('#viewer').classList.contains('waiting');
+                }""", timeout=55000)
                 assert await viewer.evaluate(CHECK_COLORS) == ["green", "red"], "Expected both source colors in decoded video"
+                if index == 1:
+                    assert not await viewer.evaluate("Boolean(document.fullscreenElement)"), "Expired activation should leave the page filled"
+                if not await viewer.evaluate("Boolean(document.fullscreenElement)"):
+                    await viewer.get_by_role("button", name="进入全屏").click()
+                await viewer.wait_for_function("document.fullscreenElement?.id === 'viewer'", timeout=5000)
+                fullscreen_frames = await viewer.evaluate("window.castTestFullscreenFrames")
+                assert fullscreen_frames and all(frame["width"] > 0 and frame["ready"] >= 2 for frame in fullscreen_frames)
                 media = await viewer.evaluate(MEDIA_STATS)
                 assert media["fullscreen"] and any((p.get("framesDecoded") or 0) > 1 for p in media["reports"])
+                if restrict_relay:
+                    relay = await viewer.evaluate("window.castTestSelectedRelay()")
+                    assert relay.get("onlyTls443") and relay.get("candidateType") == "relay" and relay.get("relayProtocol") == "tls", relay
+                    assert relay["bytesReceived"] > 0 and relay["framesDecoded"] > 1, relay
+                    media["selectedRelay"] = relay
                 print(json.dumps({"mode": mode, "viewer": index + 1, "media": media}, ensure_ascii=False), flush=True)
+                if index == 0:
+                    # Losing a viewer's track does not imply the sender stopped.
+                    # The channel remains live throughout the viewer's retry.
+                    await viewer.evaluate("document.querySelector('video').srcObject.getVideoTracks()[0].dispatchEvent(new Event('ended'))")
+                    await viewer.locator("#retry-media").wait_for(timeout=5000)
+                    assert not await viewer.locator("#password").is_visible()
+                    await viewer.locator("#retry-media").click()
+                    await viewer.wait_for_function("""() => document.querySelector('video')?.videoWidth > 0 &&
+                        !document.querySelector('#viewer').classList.contains('waiting')""", timeout=55000)
+                    assert await viewer.evaluate(CHECK_COLORS) == ["green", "red"], "Reconnected viewer must decode new frames"
 
             await sender.get_by_role("button", name="结束投屏").click()
             await sender.get_by_text("投屏已结束。", exact=True).wait_for(timeout=20000)
@@ -244,5 +293,6 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=["generated", "custom"],
                         default="custom" if os.name == "nt" else "generated")
     parser.add_argument("--startup-only", action="store_true", help="Check landing, role links and recovery without starting a cast")
+    parser.add_argument("--verify-relay", action="store_true", help="Require the second receiver to decode video via TURN/TLS on port 443")
     args = parser.parse_args()
-    asyncio.run(run(args.url, args.mode, args.startup_only))
+    asyncio.run(run(args.url, args.mode, args.startup_only, args.verify_relay))

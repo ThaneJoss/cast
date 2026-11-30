@@ -13,6 +13,8 @@ export default defineConfig({
     env: {
       SFU_APP_ID: bindings.secret(),
       SFU_APP_SECRET: bindings.secret(),
+      TURN_KEY_ID: bindings.secret(),
+      TURN_KEY_SECRET: bindings.secret(),
       ASSETS: bindings.assets(),
       ROOMS: bindings.durableObject({ worker: "cast", exportName: "Room" }),
       DIRECTORY: bindings.durableObject({ worker: "cast", exportName: "Directory" })

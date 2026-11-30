@@ -6,7 +6,7 @@
 
 1. 在发送设备上选择「发送屏幕」。通道名称和观看密码都可选填。名称最多 32 个字符，会出现在接收端列表；密码为 6–64 个字符，区分大小写，并保留首尾空格。留空的名称将自动分配，留空的密码将生成 8 位随机数字。
 2. 点击「开始投屏」，在 Chrome 中选择共享来源，再把通道名和密码告诉对方。要分享声音，先打开声音开关，并在选择器中勾选来源音频。每条通道最多支持 5 台接收设备，采集目标为 1080p、30 帧。
-3. 接收端选择通道，输入口令并点击全屏观看。浏览器拒绝全屏时仍可在网页内观看。
+3. 接收端选择通道，输入密码并点击「全屏观看」。网页会铺满屏幕，显示连接进度直至收到画面。触屏设备可点「进入全屏」进入系统全屏。桌面浏览器在点击仍有效时会自动进入系统全屏，也可手动进入。
 4. 发送端可以从网页或浏览器的共享栏结束投屏。结束时通道下线，观看凭据失效。意外断线通过最长 60 秒的租约清理。
 
 ## 运行与验证
@@ -32,7 +32,8 @@ npm run build
 
 - `public/index.html` 直接提供首页和角色入口。`app.js` 与 `src/client/media.js` 由 Vite 打包为兼容 Chromium 75 的浏览器脚本，供安卓 WebView 接收端使用。媒体直接通过 WebRTC 传入 SFU，再转发给已获准的接收端。
 - `src/server/` 校验口令和会话权限、代办 SFU 信令。每个通道有独立的 Room Durable Object，Directory 维护已上线通道的目录。网站不录制或保存媒体。
-- `SFU_APP_ID` 和 `SFU_APP_SECRET` 作为 Worker secrets 配置。测试使用独立凭据，运行日志和仓库中不应出现观看口令、会话令牌或服务密钥。
+- `SFU_APP_ID` 和 `SFU_APP_SECRET` 用于 SFU。`TURN_KEY_ID` 和 `TURN_KEY_SECRET` 来自该投屏服务专用的 Cloudflare Realtime TURN key，均配置为 Worker secrets。验证口令并分配接收席位后，服务端才向该接收端发放临时中继凭据。缺少 TURN 配置的本地环境可以使用直连。
+- 服务端接受已加入接收端上报的连接、首帧、需要手动播放、进入原生全屏和故障状态，在 Worker 日志中以 `viewer_playback` 记录。字段仅包含限定的阶段、连接状态、候选类型、协议以及是否收到或解码视频等布尔值。
 - 功能分支通过中文 PR 合入 `main`。GitHub Actions 调用 [ThaneJoss/github-ci](https://github.com/ThaneJoss/github-ci) 运行测试和生产构建。生产发布由维护者控制。在已授权的 Cloudflare 环境中运行 `npm ci && npm test && npm run build`，再执行 `npm run deploy` 上传刚验证的构建产物。如果在 Workers 控制台连接 GitHub，选择 `main`，使用相同的构建、部署命令。
 
 Realtime 按接收端出站流量计量。以平均 4 Mbps 计算，每台接收设备观看一小时约产生 1.8 GB 流量。[Realtime 定价](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)
@@ -46,4 +47,4 @@ python tests/browser-smoke.py https://cast.thanejoss.com
 
 也可在 GitHub Actions 中手动运行「线上投屏验收」。此工作流在 Windows 和 Linux 的 Chrome 上共享测试动画，另用固定版本的 Chromium 75 打开生产首页及两种角色入口，验证接收端能加载在线通道。
 
-若网页能打开、发送端却一直提示无法建立媒体连接，请检查网络是否允许浏览器连接 Cloudflare Realtime SFU。本版使用 STUN 与 SFU 直连。要求所有 WebRTC 流量经专用 TURN 中继的网络可能无法建立媒体连接。
+接收端可以直连 SFU，也可以通过 TURN 中继，包括走 TCP 443 的 TLS 连接。中继凭据有效期为 4 小时，需要继续使用时可重新加入通道。发送端仍需要能直接连通 SFU。

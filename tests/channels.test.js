@@ -235,3 +235,106 @@ test("malformed custom password attempts consume the same join limit", async (t)
   assert.equal(blocked.body.code, "RATE_LIMITED");
   assert.equal(app.calls.length, callsBefore);
 });
+
+const publicStun = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
+const tlsRelay = "turns:turn.cloudflare.com:443?transport=tcp";
+const udpRelay = "turn:turn.cloudflare.com:3478?transport=udp";
+const issuerPath = "/v1/turn/keys/fixture-turn/credentials";
+
+test("only an admitted viewer receives a temporary TURN grant, which is revoked on departure", async t => {
+  let issued = 0;
+  const revoked = [];
+  const app = createApp(t, { turn: async request => {
+    const path = new URL(request.url).pathname;
+    if (path.endsWith("/revoke")) {
+      revoked.push(path);
+      return new Response(null, { status: 204 });
+    }
+    assert.equal(path, issuerPath + "/generate-ice-servers");
+    assert.deepEqual(await request.json(), { ttl: 14_400 });
+    const username = "lease-" + ++issued;
+    return Response.json({ iceServers: [
+      { urls: [udpRelay, "turn:turn.cloudflare.com:53?transport=udp", "turns:other.example:443?transport=tcp"],
+        username, credential: "ephemeral-only" },
+      { urls: tlsRelay, username, credential: "ephemeral-only" },
+    ] });
+  } });
+  const room = await app.startRoom();
+  assert.deepEqual((await app.request("ice")).body.iceServers, publicStun);
+  assert.equal((await joinWithPassword(app, room, "wrong password")).status, 403);
+  app.failNextSubscription();
+  assert.equal((await joinWithPassword(app, room, room.password)).status, 502);
+  assert.equal(issued, 0);
+
+  const viewers = [];
+  for (let n = 1; n <= 5; n++) {
+    const join = await joinWithPassword(app, room, room.password);
+    assert.equal(join.status, 200);
+    assert.deepEqual(join.body.iceServers, [
+      ...publicStun, { urls: [udpRelay, tlsRelay], username: "lease-" + n, credential: "ephemeral-only" },
+    ]);
+    viewers.push(join.body.token);
+  }
+  assert.equal((await joinWithPassword(app, room, room.password)).status, 409);
+  assert.equal(issued, 5);
+  await app.request(`channels/${room.id}/leave`, { token: viewers[0], body: {} });
+  assert.deepEqual(revoked, [issuerPath + "/lease-1/revoke"]);
+  await app.request(`channels/${room.id}/leave`, { token: room.token, body: {} });
+  assert.equal(new Set(revoked).size, 5);
+});
+
+test("failed or malformed TURN issuance preserves direct access to the media", async t => {
+  let reply = () => new Response(null, { status: 503 });
+  const app = createApp(t, { turn: () => reply() });
+  const room = await app.startRoom();
+  for (const next of [
+    () => new Response(null, { status: 503 }),
+    () => Response.json({ iceServers: [{ urls: [tlsRelay] }] }),
+    () => Response.json({ iceServers: [{ urls: ["turns:unknown.example:443?transport=tcp"],
+      username: "u", credential: "p" }] }),
+    () => new Response(null, { status: 307, headers: { location: "https://invalid.example/" } }),
+  ]) {
+    reply = next;
+    const join = await joinWithPassword(app, room, room.password);
+    assert.equal(join.status, 200);
+    assert.equal(join.body.sessionDescription.type, "offer");
+    assert.deepEqual(join.body.iceServers, publicStun);
+  }
+});
+
+test("room issuance budget caps grants without denying a valid viewer", async t => {
+  let issued = 0;
+  const app = createApp(t, { turn: request => {
+    if (new URL(request.url).pathname.endsWith("/revoke")) return new Response(null, { status: 204 });
+    return Response.json({ iceServers: [{ urls: [tlsRelay], username: "viewer-" + ++issued, credential: "p" }] });
+  } });
+  const room = await app.startRoom();
+  for (let n = 0; n < 11; n++) {
+    const join = await joinWithPassword(app, room, room.password);
+    assert.equal(join.status, 200);
+    if (n === 10) assert.deepEqual(join.body.iceServers, publicStun);
+    await app.request(`channels/${room.id}/leave`, { token: join.body.token, body: {} });
+  }
+  assert.equal(issued, 10);
+});
+
+test("different rooms share the application's TURN issuance budget", async t => {
+  let issued = 0;
+  const app = createApp(t, { turn: request => {
+    if (new URL(request.url).pathname.endsWith("/revoke")) return new Response(null, { status: 204 });
+    return Response.json({ iceServers: [{ urls: [tlsRelay], username: "viewer-" + ++issued, credential: "p" }] });
+  } });
+  const rooms = await Promise.all(Array.from({ length: 7 }, () => app.startRoom()));
+  await Promise.all(rooms.slice(0, 6).map(async room => {
+    for (let n = 0; n < 10; n++) {
+      const join = await joinWithPassword(app, room, room.password);
+      assert.equal(join.body.iceServers.length, 2);
+      await app.request(`channels/${room.id}/leave`, { token: join.body.token, body: {} });
+    }
+  }));
+  assert.equal(issued, 60);
+  const join = await joinWithPassword(app, rooms[6], rooms[6].password);
+  assert.equal(join.status, 200);
+  assert.deepEqual(join.body.iceServers, publicStun);
+  assert.equal(issued, 60);
+});
