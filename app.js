@@ -277,7 +277,7 @@ function renderRooms(list, channels) {
   }
 }
 
-function joinForm(room) {
+function joinForm(room, joinError) {
   const signal = startView();
   workspace("加入通道", "输入发送端提供的观看密码。", `
     <form class="panel join-panel" method="post" novalidate><h2 id="join-name" dir="auto"></h2>
@@ -376,6 +376,13 @@ function joinForm(room) {
     field.removeAttribute("aria-errormessage");
     notice(feedback);
   };
+  if (joinError) {
+    if (joinError.status === 403) {
+      field.setAttribute("aria-invalid", "true");
+      field.setAttribute("aria-errormessage", "feedback");
+    }
+    notice(feedback, messageFor(joinError, "无法加入通道，请重试。"), true);
+  }
   field.focus({ preventScroll: true });
   form.onsubmit = async event => {
     event.preventDefault();
@@ -412,16 +419,9 @@ function joinForm(room) {
       showControls();
     } catch (error) {
       if (signal.aborted) return;
-      if (document.fullscreenElement === viewer) await document.exitFullscreen().catch(() => {});
-      viewer.hidden = true;
-      exitExpanded();
-      form.hidden = false;
-      if (error.status === 403) {
-        field.setAttribute("aria-invalid", "true");
-        field.setAttribute("aria-errormessage", "feedback");
-      }
-      notice(feedback, messageFor(error, "无法加入通道，请重试。"), true);
-      field.focus();
+      // Replacing the fullscreen element releases it even when the host never
+      // resolves exitFullscreen(). The password form can be used immediately.
+      joinForm(room, error);
     }
   };
 }

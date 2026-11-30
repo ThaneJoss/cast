@@ -65,6 +65,32 @@ async def fill_password(field, password):
         raise RuntimeError("Could not fill the viewing password field") from None
 
 
+async def check_fullscreen_password_retry(viewer):
+    # Some older WebViews leave both the native fullscreen layer and its exit
+    # promise pending. Keep the second viewer on the unmodified browser APIs.
+    await viewer.evaluate("() => { document.exitFullscreen = () => new Promise(() => {}); }")
+    release_join = asyncio.Event()
+
+    async def hold_join(route):
+        await release_join.wait()
+        await route.continue_()
+
+    await viewer.route("**/api/channels/*/join", hold_join, times=1)
+    try:
+        await fill_password(viewer.locator("#password"), "wrong!")
+        async with viewer.expect_response(lambda r: urlparse(r.url).path.endswith("/join")) as denied:
+            await viewer.get_by_role("button", name="全屏观看").click()
+            await viewer.wait_for_function("Boolean(document.fullscreenElement)", timeout=5000)
+            release_join.set()
+        assert (await denied.value).status == 403, "Expected the server to reject the wrong password"
+        await viewer.locator("#feedback.error").wait_for(timeout=5000)
+        assert await viewer.locator("#password").is_editable()
+        assert not await viewer.evaluate("document.querySelector('video').srcObject")
+    finally:
+        release_join.set()
+        await viewer.evaluate("delete document.exitFullscreen")
+
+
 async def check_startup(browser, url):
     # The landing page and recovery link must remain usable when the interactive
     # bundle cannot start. Exercise retry against a new document and a real API.
@@ -189,12 +215,7 @@ async def run(url, mode, startup_only=False):
                 await viewer.locator('a[href="#receive"]').click()
                 await viewer.get_by_role("button", name=room, exact=False).click()
                 if index == 0:
-                    await fill_password(viewer.locator("#password"), "wrong!")
-                    async with viewer.expect_response(lambda r: urlparse(r.url).path.endswith("/join")) as denied:
-                        await viewer.get_by_role("button", name="全屏观看").click()
-                    assert (await denied.value).status == 403, "Expected the server to reject the six-character password"
-                    await viewer.locator("#feedback.error").wait_for()
-                    assert not await viewer.evaluate("document.querySelector('video').srcObject")
+                    await check_fullscreen_password_retry(viewer)
                 await fill_password(viewer.locator("#password"), password)
                 await viewer.get_by_role("button", name="全屏观看").click()
                 async with asyncio.timeout(55):
