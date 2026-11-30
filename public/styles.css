@@ -220,6 +220,15 @@ dialog p { color: var(--muted); }
 .room-id { display: block; margin-top: 3px; font-weight: 450; color: var(--muted); font-variant-numeric: tabular-nums; }
 .credential .code { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
 .join-panel .password-entry { max-width: 380px; margin-bottom: 20px; }
+@media (min-width: 761px) and (max-height: 850px) {
+  #app:has(.setup-panel) { padding-top: 28px; }
+  .workspace:has(.setup-panel) .back { margin-bottom: 14px; }
+  .setup-panel { margin-top: 20px; }
+  .setup-controls { padding: 24px 32px; }
+  .setup-controls h2 { margin-bottom: 14px; }
+  .setup-field + .setup-field { margin-top: 13px; }
+  .sound-row { margin: 14px 0; padding-block: 11px; }
+}
 @media (max-width: 760px) {
   .setup-panel { grid-template-columns: 1fr; }
   .channel-preview { min-height: 135px; gap: 16px; padding: 20px 25px; }
