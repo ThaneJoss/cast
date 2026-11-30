@@ -75,7 +75,7 @@ async def run(url):
                       if "/api/" in r.url else None)
             await sender.locator('a[href="#send"]').click()
             await sender.get_by_role("button", name="开始投屏").click()
-            await sender.wait_for_function("document.querySelector('#reveal') || document.querySelector('#feedback.error')", timeout=65000)
+            await sender.locator("#reveal, #feedback.error").wait_for(timeout=65000)
             if not await sender.locator("#reveal").count():
                 raise AssertionError({"message": await sender.locator("#feedback").inner_text(),
                                       "signaling": events, "media": await sender.evaluate(MEDIA_STATS)})
@@ -98,7 +98,9 @@ async def run(url):
                     assert not await viewer.evaluate("document.querySelector('video').srcObject")
                 await viewer.locator("#password").fill(password)
                 await viewer.get_by_role("button", name="全屏观看").click()
-                await viewer.wait_for_function("document.querySelector('video')?.videoWidth > 0", timeout=55000)
+                async with asyncio.timeout(55):
+                    while not await viewer.evaluate("document.querySelector('video')?.videoWidth > 0"):
+                        await asyncio.sleep(0.15)
                 assert await viewer.evaluate(CHECK_COLORS) == ["green", "red"], "Expected both source colors in decoded video"
                 media = await viewer.evaluate(MEDIA_STATS)
                 assert media["fullscreen"] and any((p.get("framesDecoded") or 0) > 1 for p in media["reports"])
