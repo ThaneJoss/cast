@@ -3,7 +3,7 @@ import { badRequest } from "./http.js";
 // Only finite browser states reach observability. SDP, device identifiers,
 // candidate addresses and arbitrary client text have no representation here.
 const values = {
-  event: ["transport", "first-frame", "no-frame", "failure"],
+  event: ["transport", "first-frame", "no-frame", "needs-play", "fullscreen", "failure"],
   step: ["configure", "offer", "answer", "connect", "play"],
   ice: ["new", "checking", "connected", "completed", "disconnected", "failed", "closed"],
   connection: ["new", "connecting", "connected", "disconnected", "failed", "closed"],

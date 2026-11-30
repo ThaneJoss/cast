@@ -17,6 +17,8 @@ test("only the admitted receiver can record finite playback states while its sea
   }
   assert.equal((await report(token, body)).status, 200);
   assert.equal((await report(token, body)).status, 200);
+  assert.equal((await report(token, { event: "needs-play", step: "play" })).status, 200);
+  assert.equal((await report(token, { event: "fullscreen", step: "play" })).status, 200);
   await app.request(path + "/leave", { token, body: {} });
   assert.equal((await report(token, body)).status, 401);
 });
