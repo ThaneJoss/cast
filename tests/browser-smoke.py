@@ -5,12 +5,16 @@
 
 CHROME_BIN can point to an installed Chrome or Chromium executable. Each run
 creates one temporary channel and uses a generated tab as its only capture source.
+Windows exercises a custom channel name and password; other platforms exercise
+automatic generation. Use --mode custom or --mode generated to select either flow.
 """
 import argparse
 import asyncio
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shutil
 from urllib.parse import urlparse
 
@@ -52,7 +56,16 @@ CHECK_COLORS = """async () => {
 }"""
 
 
-async def run(url):
+async def fill_password(field, password):
+    # Playwright includes fill() arguments in timeout diagnostics. Keep the
+    # short-lived password out of the job log, including on failed runs.
+    try:
+        await field.fill(password)
+    except Exception:
+        raise RuntimeError("Could not fill the viewing password field") from None
+
+
+async def run(url, mode):
     executable = os.getenv("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
     if not executable and os.name == "nt":
         for directory in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
@@ -80,6 +93,17 @@ async def run(url):
             sender.on("response", lambda r: events.append((r.request.method, urlparse(r.url).path.rsplit("/", 1)[-1], r.status))
                       if "/api/" in r.url else None)
             await sender.locator('a[href="#send"]').click()
+            name_field = sender.locator("#room-name")
+            password_field = sender.locator("#room-password")
+            assert await name_field.input_value() == "" and await password_field.input_value() == ""
+            if mode == "custom":
+                custom_name = "浏览器验收 · " + secrets.token_hex(5)
+                # 64 Unicode code points, including an astral character that takes
+                # two UTF-16 code units in the browser.
+                custom_password = "投📺 A9!" + secrets.token_hex(29)
+                assert len(custom_password) == 64
+                await name_field.fill(custom_name)
+                await fill_password(password_field, custom_password)
             await sender.get_by_role("button", name="开始投屏").click()
             await sender.locator("#reveal, #feedback.error").wait_for(timeout=65000)
             if not await sender.locator("#reveal").count():
@@ -88,6 +112,12 @@ async def run(url):
             await sender.locator("#reveal").click()
             password = await sender.locator("#code").inner_text()
             room = await sender.locator("#channel-name").inner_text()
+            if mode == "custom":
+                assert room == custom_name, "Sender changed the chosen channel name"
+                assert password == custom_password, "Sender changed the chosen password"
+            else:
+                assert room.strip(), "Expected an automatically generated channel name"
+                assert re.fullmatch(r"[0-9]{8}", password), "Expected an eight-digit generated password"
             for index in range(2):
                 context = await browser.new_context()
                 await context.add_init_script(OBSERVE_CONNECTIONS)
@@ -97,12 +127,13 @@ async def run(url):
                 await viewer.locator('a[href="#receive"]').click()
                 await viewer.get_by_role("button", name=room, exact=False).click()
                 if index == 0:
-                    wrong = "00000001" if password == "00000000" else "00000000"
-                    await viewer.locator("#password").fill(wrong)
-                    await viewer.get_by_role("button", name="全屏观看").click()
+                    await fill_password(viewer.locator("#password"), "wrong!")
+                    async with viewer.expect_response(lambda r: urlparse(r.url).path.endswith("/join")) as denied:
+                        await viewer.get_by_role("button", name="全屏观看").click()
+                    assert (await denied.value).status == 403, "Expected the server to reject the six-character password"
                     await viewer.locator("#feedback.error").wait_for()
                     assert not await viewer.evaluate("document.querySelector('video').srcObject")
-                await viewer.locator("#password").fill(password)
+                await fill_password(viewer.locator("#password"), password)
                 await viewer.get_by_role("button", name="全屏观看").click()
                 async with asyncio.timeout(55):
                     while not await viewer.evaluate("document.querySelector('video')?.videoWidth > 0"):
@@ -110,7 +141,7 @@ async def run(url):
                 assert await viewer.evaluate(CHECK_COLORS) == ["green", "red"], "Expected both source colors in decoded video"
                 media = await viewer.evaluate(MEDIA_STATS)
                 assert media["fullscreen"] and any((p.get("framesDecoded") or 0) > 1 for p in media["reports"])
-                print(json.dumps({"viewer": index + 1, "media": media}, ensure_ascii=False), flush=True)
+                print(json.dumps({"mode": mode, "viewer": index + 1, "media": media}, ensure_ascii=False), flush=True)
 
             await sender.get_by_role("button", name="结束投屏").click()
             await sender.get_by_text("投屏已结束。", exact=True).wait_for(timeout=20000)
@@ -127,4 +158,7 @@ async def run(url):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url", help="Cast site to test")
-    asyncio.run(run(parser.parse_args().url))
+    parser.add_argument("--mode", choices=["generated", "custom"],
+                        default="custom" if os.name == "nt" else "generated")
+    args = parser.parse_args()
+    asyncio.run(run(args.url, args.mode))

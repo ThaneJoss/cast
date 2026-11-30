@@ -116,3 +116,122 @@ test("a silent sender disappears after its 60-second lease", { timeout: 75_000 }
   assert.deepEqual((await app.request("channels")).body.channels, []);
   assert.equal((await app.request(path + "/join", { body: { password: room.password } })).status, 404);
 });
+
+async function startConfiguredRoom(app, options) {
+  const created = await app.request("channels", { body: { ...publisher, ...options } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const room = created.body;
+  const ready = await app.request(`channels/${room.id}/ready`, { body: {}, token: room.token });
+  assert.equal(ready.status, 200);
+  return room;
+}
+
+function joinWithPassword(app, room, password) {
+  return app.request(`channels/${room.id}/join`, { body: { password } });
+}
+
+test("channel name and password can independently be supplied or generated", async (t) => {
+  const app = createApp(t);
+  const nameOnly = await startConfiguredRoom(app, { name: "  工作室 👩‍💻  " });
+  assert.equal(nameOnly.name, "工作室 👩‍💻");
+  assert.match(nameOnly.password, /^\d{8}$/);
+  assert.equal((await joinWithPassword(app, nameOnly, nameOnly.password)).status, 200);
+
+  const passwordOnly = await startConfiguredRoom(app, { password: "246810" });
+  assert.match(passwordOnly.name, /^投屏 \S+$/);
+  assert.equal(passwordOnly.password, "246810");
+  assert.equal((await joinWithPassword(app, passwordOnly, "246810")).status, 200);
+
+  for (const name of ["", " \u3000 "]) {
+    const generated = await startConfiguredRoom(app, { name, password: "" });
+    assert.match(generated.name, /^投屏 \S+$/);
+    assert.match(generated.password, /^\d{8}$/);
+  }
+});
+
+test("custom fields use Unicode code-point lengths at both bounds", async (t) => {
+  const app = createApp(t);
+  for (const [name, password] of [["🖥", "🔑".repeat(6)], ["🖥".repeat(32), "🔑".repeat(64)]]) {
+    const room = await startConfiguredRoom(app, { name, password });
+    assert.equal(room.name, name);
+    assert.equal(room.password, password);
+    assert.equal((await joinWithPassword(app, room, password)).status, 200);
+  }
+});
+
+for (const { field, code, invalid } of [
+  {
+    field: "name", code: "INVALID_NAME",
+    invalid: [null, 123456, "\u200d\ufe0f", "🖥".repeat(33), "末尾换行\n", "\t", "\u0000名称",
+      "方向\u202e覆盖", "方向\u2066隔离", "行\u2028分隔", "段\u2029分隔", "\ud800"],
+  },
+  {
+    field: "password", code: "INVALID_PASSWORD",
+    invalid: [null, 123456, [], "🔑".repeat(5), "🔑".repeat(65), " 　    ", "abcdef\n",
+      "abc\u0000def", "abc\u2028def", "abc\u2029def", "abcde\udc00", "abcde\ud800"],
+  },
+]) {
+  test(`invalid custom ${field} is rejected before allocating an SFU session`, async (t) => {
+    const app = createApp(t);
+    for (const value of invalid) {
+      const response = await app.request("channels", { body: { ...publisher, [field]: value } });
+      assert.equal(response.status, 400, JSON.stringify(value));
+      assert.equal(response.body.code, code);
+    }
+    assert.equal(app.calls.length, 0);
+    assert.deepEqual((await app.request("channels")).body.channels, []);
+  });
+}
+
+test("custom passwords preserve case, Unicode composition and surrounding spaces", async (t) => {
+  const app = createApp(t);
+  const password = " Café🔑 ";
+  const room = await startConfiguredRoom(app, { password });
+  assert.equal(room.password, password);
+  const callsBefore = app.calls.length;
+  for (const altered of [password.trim(), password.toLowerCase(), password.normalize("NFD")]) {
+    const response = await joinWithPassword(app, room, altered);
+    assert.equal(response.status, 403);
+    assert.equal(response.body.code, "BAD_PASSWORD");
+  }
+  assert.equal(app.calls.length, callsBefore);
+  assert.equal((await joinWithPassword(app, room, password)).status, 200);
+});
+
+test("two channels with the same name retain separate credentials and lifetimes", async (t) => {
+  const app = createApp(t);
+  const first = await startConfiguredRoom(app, { name: "会议室", password: "first🔑" });
+  const second = await startConfiguredRoom(app, { name: "会议室", password: "second🔑" });
+  assert.notEqual(first.id, second.id);
+  assert.notEqual(first.token, second.token);
+  const listings = (await app.request("channels")).body.channels;
+  assert.deepEqual(new Set(listings.map(c => c.id)), new Set([first.id, second.id]));
+  for (const entry of listings) {
+    assert.deepEqual(entry, { id: entry.id, name: "会议室", viewers: 0, maxViewers: 5 });
+  }
+
+  const wrongRoom = await joinWithPassword(app, first, second.password);
+  assert.equal(wrongRoom.status, 403);
+  assert.equal(wrongRoom.body.code, "BAD_PASSWORD");
+  const wrongToken = await app.request(`channels/${second.id}/leave`, { body: {}, token: first.token });
+  assert.equal(wrongToken.status, 401);
+  const leave = await app.request(`channels/${first.id}/leave`, { body: {}, token: first.token });
+  assert.equal(leave.status, 200);
+  assert.deepEqual((await app.request("channels")).body.channels.map(c => c.id), [second.id]);
+  assert.equal((await joinWithPassword(app, second, second.password)).status, 200);
+});
+
+test("malformed custom password attempts consume the same join limit", async (t) => {
+  const app = createApp(t);
+  const room = await startConfiguredRoom(app, { password: "测试密码🔐🔐" });
+  const callsBefore = app.calls.length;
+  for (const malformed of [null, 123456, "x", "🔑".repeat(65), "abcde\udc00"]) {
+    const denied = await joinWithPassword(app, room, malformed);
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.code, "BAD_PASSWORD");
+  }
+  const blocked = await joinWithPassword(app, room, room.password);
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.body.code, "RATE_LIMITED");
+  assert.equal(app.calls.length, callsBefore);
+});
