@@ -24,7 +24,7 @@ function startView() {
 
 function home() {
   startView();
-  document.title = "投屏台";
+  document.title = "映渡 · 网页投屏";
   app.innerHTML = `<h1 tabindex="-1">浏览器投屏</h1>
     <p class="intro">分享这台设备的屏幕，或加入一个正在投屏的通道。</p>
     <div class="choices">
@@ -38,7 +38,7 @@ function home() {
 }
 
 function workspace(title, subtitle, panel) {
-  document.title = `${title} · 投屏台`;
+  document.title = `${title} · 映渡`;
   app.innerHTML = `<div class="workspace"><a class="back" href="#home">${icon("back")}返回首页</a>
     <h1 tabindex="-1">${title}</h1><p class="intro">${subtitle}</p>${panel}</div>`;
 }
