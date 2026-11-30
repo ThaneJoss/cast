@@ -3,7 +3,7 @@ import { directoryStub, digest, failure, json, publicError, readJson } from "./h
 export { Directory } from "./directory.js";
 export { Room } from "./room.js";
 
-const CHANNEL_ROUTE = /^\/api\/channels\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/(ready|join|answer|heartbeat|leave)$/;
+const CHANNEL_ROUTE = /^\/api\/channels\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/(ready|join|answer|playback|heartbeat|leave)$/;
 
 export default {
   async fetch(request, env) {
@@ -26,7 +26,7 @@ export default {
       if (request.method !== "POST") throw failure(405, "METHOD_NOT_ALLOWED", "请求方式有误。");
       const action = route?.[2] ?? "create";
       const id = route?.[1] ?? crypto.randomUUID();
-      const body = ["create", "join", "answer"].includes(action) ? await readJson(request) : {};
+      const body = ["create", "join", "answer", "playback"].includes(action) ? await readJson(request) : {};
       if (action === "create") {
         if (!env.SFU_APP_ID || !env.SFU_APP_SECRET) {
           throw failure(503, "MEDIA_UNAVAILABLE", "媒体服务尚未配置。");

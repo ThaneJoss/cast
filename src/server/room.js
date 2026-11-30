@@ -2,6 +2,8 @@ import {
   LEASE_MS, MAX_VIEWERS, digest, directoryStub, failure, json, publicError, rateLimited,
 } from "./http.js";
 import { answer, closeTracks, createSession, publish, subscribe, validatePublication } from "./sfu.js";
+import { revokeViewerGrant, viewerIceServers } from "./turn.js";
+import { playbackReport } from "./playback.js";
 
 const gone = () => failure(404, "CHANNEL_GONE", "这个通道已结束，请返回列表。");
 const denied = () => failure(401, "INVALID_TOKEN", "连接已失效，请重新加入。");
@@ -56,6 +58,17 @@ export class Room {
     const participant = isPublisher ? room.publisher : room.viewers.find(viewer => viewer.key === key);
     if (!participant) throw denied();
     switch (action) {
+      case "playback": {
+        if (isPublisher) throw denied();
+        const report = playbackReport(body);
+        participant.playbackEvents ??= [];
+        if (!participant.playbackEvents.includes(report.event)) {
+          participant.playbackEvents.push(report.event);
+          await this.save(room);
+          console.info("viewer_playback", report);
+        }
+        return json({ ok: true });
+      }
       case "ready":
         if (!isPublisher) throw denied();
         participant.ready = true;
@@ -138,7 +151,7 @@ export class Room {
     await this.checkPassword(room, password, client);
     // Until the SFU confirms a detached track is closed, it still occupies
     // its seat. This keeps a failed close from creating a sixth media stream.
-    const closingSeats = room.cleanup.filter(item => item.viewer).length;
+    const closingSeats = room.cleanup.filter(item => item.viewer && !item.mediaClosed).length;
     if (room.viewers.length + closingSeats >= MAX_VIEWERS) {
       throw failure(409, "CHANNEL_FULL", "通道已满，最多支持五个接收端。");
     }
@@ -152,13 +165,15 @@ export class Room {
     try {
       const allocation = await subscribe(this.env, viewer.sessionId, room.publisher.sessionId, room.publisher.tracks);
       viewer.tracks = allocation.tracks;
+      const { iceServers, grant } = await viewerIceServers(this.env, room.id);
+      viewer.turnGrant = grant;
       if (room.publisher.expires <= Date.now()) {
         endRoom(room);
         throw gone();
       }
       room.directorySync = Date.now();
       await this.flush(room);
-      return json({ token, sessionDescription: allocation.sessionDescription });
+      return json({ token, sessionDescription: allocation.sessionDescription, iceServers });
     } catch (error) {
       if (room.viewers.includes(viewer)) removeViewer(room, viewer);
       await this.flush(room);
@@ -237,10 +252,14 @@ export class Room {
     const due = room.cleanup.filter(item => item.nextTry <= now);
     if (due.length) {
       await Promise.all(due.map(async item => {
-        try {
-          await closeTracks(this.env, item.sessionId, item.tracks);
-          item.closed = true;
-        } catch {
+        const [media, relay] = await Promise.allSettled([
+          item.mediaClosed || closeTracks(this.env, item.sessionId, item.tracks),
+          revokeViewerGrant(this.env, item.turnGrant),
+        ]);
+        item.mediaClosed = media.status === "fulfilled";
+        if (relay.status === "fulfilled" && relay.value) item.turnGrant = null;
+        item.closed = item.mediaClosed && !item.turnGrant;
+        if (!item.closed) {
           item.failures++;
           item.nextTry = Date.now() + Math.min(300_000, 2000 * 2 ** Math.min(item.failures, 8));
         }
@@ -282,6 +301,7 @@ function randomPassword() {
 function enqueueClose(room, participant, viewer) {
   room.cleanup.push({
     sessionId: participant.sessionId, tracks: participant.tracks,
+    turnGrant: participant.turnGrant ?? null,
     nextTry: Date.now(), failures: 0, viewer,
   });
 }

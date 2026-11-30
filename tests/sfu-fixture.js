@@ -25,7 +25,7 @@ export const receiverAnswer = {
 
 // Simulate only Cloudflare's authenticated HTTP boundary. Routing, password checks,
 // durable storage, viewer reservations and cleanup run in the real Workers runtime.
-export function createApp(t) {
+export function createApp(t, { turn } = {}) {
   const calls = [];
   const sessions = new Map();
   const fixtureErrors = [];
@@ -34,6 +34,12 @@ export function createApp(t) {
   async function handleSfu(request) {
     const { hostname, pathname } = new URL(request.url);
     assert.equal(hostname, "rtc.live.cloudflare.com");
+    if (pathname.startsWith("/v1/turn/")) {
+      assert.ok(turn, "unexpected TURN request");
+      assert.equal(request.method, "POST");
+      assert.equal(request.headers.get("authorization"), "Bearer fixture-turn-secret");
+      return turn(request);
+    }
     const prefix = "/v1/apps/test-app/sessions/";
     assert.ok(pathname.startsWith(prefix), pathname);
     assert.equal(request.headers.get("authorization"), "Bearer test-secret");
@@ -100,6 +106,13 @@ export function createApp(t) {
   for (const file of readdirSync(modulesRoot).filter((file) => file.endsWith(".js"))) {
     modules[file] = { type: "esm", contents: readFileSync(modulesRoot + "/" + file, "utf8") };
   }
+  const testEnv = { ...env };
+  delete testEnv.TURN_KEY_ID;
+  delete testEnv.TURN_KEY_SECRET;
+  if (turn) {
+    testEnv.TURN_KEY_ID = { type: "text", value: "fixture-turn" };
+    testEnv.TURN_KEY_SECRET = { type: "text", value: "fixture-turn-secret" };
+  }
   const runtime = new Miniflare({
     cf: false,
     telemetry: { enabled: false },
@@ -109,7 +122,7 @@ export function createApp(t) {
         manifest: { mainModule: basename(mainFile), modulesRoot, modules },
         assets: { directory: fileURLToPath(new URL("../public", import.meta.url)), ...config.worker.assets, hasUserWorker: true },
         env: {
-          ...env,
+          ...testEnv,
           SFU_APP_ID: { type: "text", value: "test-app" },
           SFU_APP_SECRET: { type: "text", value: "test-secret" },
         },
