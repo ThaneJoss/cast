@@ -36,3 +36,10 @@ npm run build
 - 功能分支通过中文 PR 合入 `main`。GitHub Actions 调用 [ThaneJoss/github-ci](https://github.com/ThaneJoss/github-ci) 运行测试和生产构建。Cloudflare Workers Builds 跟踪 `main`，运行 `npm ci && npm test && npm run build`，成功后执行 `npm run deploy` 发布同一份构建产物。
 
 Realtime 按接收端出站流量计量。以平均 4 Mbps 计算，每台接收设备观看一小时约产生 1.8 GB 流量。[Realtime 定价](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)
+
+部署后可用 Chromium 与 Python Playwright 测试实际视频。命令会开启一个专用动态标签页作为共享来源，在两个独立的浏览器会话中检查错误口令、全屏、解码后的画面和结束通知，并关闭测试通道。
+
+```sh
+python -m pip install playwright
+python tests/browser-smoke.py https://cast.thanejoss.com
+```

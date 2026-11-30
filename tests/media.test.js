@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { publishScreen, watchRoom } from "../public/media.js";
+
+function supplyBrowser(t, peer) {
+  const globals = {
+    window: new EventTarget(),
+    RTCPeerConnection: class { constructor() { return peer; } },
+    MediaStream: class { getTracks() { return []; } },
+  };
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else delete globalThis[key];
+    });
+  }
+}
+
+test("a cancelled join releases a late seat exactly once without applying its offer", async (t) => {
+  const peer = Object.assign(new EventTarget(), { close: t.mock.fn(), setRemoteDescription: t.mock.fn() });
+  supplyBrowser(t, peer);
+  const requested = Promise.withResolvers();
+  const allocation = Promise.withResolvers();
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push({ path, init });
+    if (path === "/api/ice") return Response.json({ iceServers: [] });
+    if (path.endsWith("/join")) {
+      requested.resolve();
+      return allocation.promise;
+    }
+    return Response.json({ ok: true });
+  });
+
+  const cancel = new AbortController();
+  const viewing = watchRoom("channel-1", "12345678", { signal: cancel.signal });
+  await requested.promise;
+  cancel.abort();
+  window.dispatchEvent(new Event("pagehide"));
+  assert.equal(peer.close.mock.callCount(), 1);
+  allocation.resolve(Response.json({ token: "late-seat", sessionDescription: { type: "offer", sdp: "late" } }));
+  await assert.rejects(viewing, { name: "AbortError" });
+
+  assert.deepEqual(calls.map(call => call.path), ["/api/ice", "/api/channels/channel-1/join", "/api/channels/channel-1/leave"]);
+  assert.deepEqual(JSON.parse(calls[1].init.body), { password: "12345678" });
+  assert.equal(calls[2].init.headers.Authorization, "Bearer late-seat");
+  assert.equal(peer.setRemoteDescription.mock.callCount(), 0);
+});
+
+test("publish sends the gathered SDP with both track mids and ends the shared capture once", async (t) => {
+  const tracks = ["video", "audio"].map(kind => Object.assign(new EventTarget(), {
+    kind, readyState: "live", stop: t.mock.fn(),
+  }));
+  const stream = { getVideoTracks: () => [tracks[0]], getAudioTracks: () => [tracks[1]], getTracks: () => tracks };
+  const gathered = { type: "offer", sdp: "offer with candidates" };
+  const answer = { type: "answer", sdp: "negotiated answer" };
+  const peer = Object.assign(new EventTarget(), {
+    iceGatheringState: "complete", connectionState: "connected",
+    addTransceiver: t.mock.fn(track => ({ mid: track.kind === "video" ? "v2" : "a5", sender: { track } })),
+    createOffer: () => ({ type: "offer", sdp: "initial offer" }),
+    setLocalDescription() { this.localDescription = { toJSON: () => gathered }; },
+    setRemoteDescription: t.mock.fn(), close: t.mock.fn(),
+  });
+  supplyBrowser(t, peer);
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push({ path, init });
+    if (path === "/api/ice") return Response.json({ iceServers: [] });
+    if (path === "/api/channels") return Response.json({
+      id: "channel-2", name: "投屏", password: "12345678", token: "owner", sessionDescription: answer,
+    });
+    return Response.json({ ok: true });
+  });
+
+  const onEnd = t.mock.fn();
+  const publication = await publishScreen(stream, { onEnd });
+  try {
+    const directions = peer.addTransceiver.mock.calls.map(({ arguments: [, init] }) => init.direction);
+    assert.deepEqual(directions, ["sendonly", "sendonly"]);
+    assert.deepEqual(JSON.parse(calls[1].init.body), {
+      sessionDescription: gathered, tracks: [{ mid: "v2", kind: "video" }, { mid: "a5", kind: "audio" }],
+    });
+    assert.deepEqual(peer.setRemoteDescription.mock.calls[0].arguments, [answer]);
+    tracks[0].dispatchEvent(new Event("ended"));
+    assert.equal(onEnd.mock.callCount(), 1);
+  } finally {
+    await publication.stop();
+  }
+
+  assert.deepEqual(calls.map(call => call.path),
+    ["/api/ice", "/api/channels", "/api/channels/channel-2/ready", "/api/channels/channel-2/leave"]);
+  assert.equal(calls[2].init.headers.Authorization, "Bearer owner");
+  assert.equal(calls[3].init.headers.Authorization, "Bearer owner");
+  assert.equal(peer.close.mock.callCount(), 1);
+  for (const track of tracks) assert.equal(track.stop.mock.callCount(), 1);
+});

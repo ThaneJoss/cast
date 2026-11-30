@@ -1,0 +1,121 @@
+"""Run against a deployed Cast site with installed Chromium and Python Playwright.
+
+    python -m pip install playwright
+    python tests/browser-smoke.py https://cast.example
+
+CHROME_BIN can point to an installed Chrome or Chromium executable. Each run
+creates one temporary channel and uses a generated tab as its only capture source.
+"""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+from urllib.parse import urlparse
+
+from playwright.async_api import async_playwright
+
+SOURCE_TITLE = "Cast smoke test animation"
+SOURCE_HTML = """<!doctype html><title>Cast smoke test animation</title>
+<style>body{animation:color .8s steps(1,end) infinite}
+@keyframes color{0%{background:#ed3822}50%{background:#269c43}}</style>
+<h1>Cast media test</h1>"""
+OBSERVE_CONNECTIONS = """window.castTestPeers = [];
+window.RTCPeerConnection = class extends RTCPeerConnection {
+  constructor(...args) { super(...args); window.castTestPeers.push(this); }
+};"""
+MEDIA_STATS = """async () => {
+  const v = document.querySelector('video');
+  const reports = [];
+  for (const peer of window.castTestPeers) {
+    const stats = await peer.getStats();
+    const track = [...stats.values()].find(s => s.type === 'inbound-rtp' && s.kind === 'video');
+    reports.push({state: peer.connectionState, ice: peer.iceConnectionState,
+      framesDecoded: track?.framesDecoded, bytesReceived: track?.bytesReceived});
+  }
+  return { reports, width: v?.videoWidth, height: v?.videoHeight,
+    fullscreen: document.fullscreenElement?.id === 'viewer' };
+}"""
+CHECK_COLORS = """async () => {
+  const video = document.querySelector('video');
+  const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
+  const ctx = canvas.getContext('2d', {willReadFrequently: true});
+  const colors = new Set();
+  for(let i=0; i < 40 && colors.size < 2; i++) {
+    ctx.drawImage(video, video.videoWidth/2, video.videoHeight/2, 1, 1, 0, 0, 1, 1);
+    const [r,g] = ctx.getImageData(0,0,1,1).data;
+    if(r>g+50) colors.add('red'); if(g>r+50) colors.add('green');
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+  return [...colors].sort();
+}"""
+
+
+async def run(url):
+    executable = os.getenv("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
+    if not executable:
+        raise RuntimeError("Install Chromium or set CHROME_BIN")
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(executable_path=Path(executable), args=[
+            "--enable-usermedia-screen-capturing",
+            "--auto-select-tab-capture-source-by-title=" + SOURCE_TITLE,
+            "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+        ])
+        sender_context = await browser.new_context(viewport={"width": 1024, "height": 640})
+        await sender_context.add_init_script(OBSERVE_CONNECTIONS)
+        source = await sender_context.new_page()
+        await source.set_content(SOURCE_HTML)
+        sender = await sender_context.new_page()
+        events = []
+        viewers = []
+        try:
+            await sender.goto(url)
+            sender.on("response", lambda r: events.append((r.request.method, urlparse(r.url).path.rsplit("/", 1)[-1], r.status))
+                      if "/api/" in r.url else None)
+            await sender.locator('a[href="#send"]').click()
+            await sender.get_by_role("button", name="开始投屏").click()
+            await sender.wait_for_function("document.querySelector('#reveal') || document.querySelector('#feedback.error')", timeout=65000)
+            if not await sender.locator("#reveal").count():
+                raise AssertionError({"message": await sender.locator("#feedback").inner_text(),
+                                      "signaling": events, "media": await sender.evaluate(MEDIA_STATS)})
+            await sender.locator("#reveal").click()
+            password = await sender.locator("#code").inner_text()
+            room = await sender.locator("#channel-name").inner_text()
+            for index in range(2):
+                context = await browser.new_context()
+                await context.add_init_script(OBSERVE_CONNECTIONS)
+                viewer = await context.new_page()
+                viewers.append(viewer)
+                await viewer.goto(url)
+                await viewer.locator('a[href="#receive"]').click()
+                await viewer.get_by_role("button", name=room, exact=False).click()
+                if index == 0:
+                    wrong = "00000001" if password == "00000000" else "00000000"
+                    await viewer.locator("#password").fill(wrong)
+                    await viewer.get_by_role("button", name="全屏观看").click()
+                    await viewer.locator("#feedback.error").wait_for()
+                    assert not await viewer.evaluate("document.querySelector('video').srcObject")
+                await viewer.locator("#password").fill(password)
+                await viewer.get_by_role("button", name="全屏观看").click()
+                await viewer.wait_for_function("document.querySelector('video')?.videoWidth > 0", timeout=55000)
+                assert await viewer.evaluate(CHECK_COLORS) == ["green", "red"], "Expected both source colors in decoded video"
+                media = await viewer.evaluate(MEDIA_STATS)
+                assert media["fullscreen"] and any((p.get("framesDecoded") or 0) > 1 for p in media["reports"])
+                print(json.dumps({"viewer": index + 1, "media": media}, ensure_ascii=False), flush=True)
+
+            await sender.get_by_role("button", name="结束投屏").click()
+            for page in viewers:
+                await page.get_by_role("heading", name="在线通道").wait_for(timeout=45000)
+                await page.get_by_role("button", name=room, exact=False).wait_for(state="detached")
+            print("Two independent receivers decoded the generated animation in fullscreen and observed the channel close.")
+        finally:
+            if await sender.locator("#end").is_visible():
+                await sender.locator("#end").click()
+            await browser.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("url", help="Cast site to test")
+    asyncio.run(run(parser.parse_args().url))
