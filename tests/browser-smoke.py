@@ -108,7 +108,7 @@ async def run(url):
 
             await sender.get_by_role("button", name="结束投屏").click()
             for page in viewers:
-                await page.get_by_role("heading", name="在线通道").wait_for(timeout=45000)
+                await page.get_by_role("heading", name="在线通道", exact=True).wait_for(timeout=45000)
                 await page.get_by_role("button", name=room, exact=False).wait_for(state="detached")
             print("Two independent receivers decoded the generated animation in fullscreen and observed the channel close.")
         finally:
