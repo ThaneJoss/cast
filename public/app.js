@@ -32,9 +32,9 @@ function home() {
         <div class="card-body"><h2>发送端</h2><p>选择要共享的屏幕、窗口或标签页。</p>
         <div class="card-footer">发送屏幕<span class="arrow-disc">${icon("arrow")}</span></div></div></a>
       <a class="role-card receive" href="#receive">${illustration("receive")}
-        <div class="card-body"><h2>接收端</h2><p>查找在线通道，输入口令后全屏观看。</p>
+        <div class="card-body"><h2>接收端</h2><p>查找在线通道，输入密码后全屏观看。</p>
         <div class="card-footer">接收投屏<span class="arrow-disc">${icon("arrow")}</span></div></div></a>
-    </div><p class="hint">${icon("lock")}每次投屏使用独立口令，结束共享后自动失效。</p>`;
+    </div><p class="hint">${icon("lock")}观看需要通道密码，结束共享后通道即关闭。</p>`;
 }
 
 function workspace(title, subtitle, panel) {
@@ -53,21 +53,112 @@ function messageFor(error, fallback) {
   return error instanceof Error && /[\u3400-\u9fff]/u.test(error.message) ? error.message : fallback;
 }
 
+const controlCharacter = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/u;
+
+function nameError(value) {
+  if (controlCharacter.test(value) || /\p{Cf}/u.test(value.replace(/[\u200C\u200D]/g, ""))) {
+    return "通道名称含有换行或不可用的控制字符，请修改。";
+  }
+  const name = value.trim();
+  if (!name) return "";
+  if ([...name].length > 32) return "通道名称最多可输入 32 个字符。";
+  if (/^[\s\p{Default_Ignorable_Code_Point}]+$/u.test(name)) return "通道名称需要包含可见字符。";
+  return "";
+}
+
+function passwordError(value) {
+  const length = [...value].length;
+  if (controlCharacter.test(value) || !value.trim()) return "观看密码不能全为空格，也不能含有控制字符。";
+  if (length < 6 || length > 64) return "观看密码需要 6 至 64 个字符。";
+  return "";
+}
+
+function bindPasswordToggle(field, button) {
+  function setVisible(show) {
+    field.type = show ? "text" : "password";
+    button.setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
+    button.innerHTML = icon(show ? "eye-off" : "eye");
+  }
+  button.onclick = () => setVisible(field.type === "password");
+  return () => setVisible(false);
+}
+
 function sender(message = "") {
   const signal = startView();
-  workspace("发送屏幕", "用 Windows 版 Chrome 选择共享内容，再将观看口令发给对方。", `
-    <section class="panel"><h2>准备投屏</h2>
-      <div class="config-block"><label class="toggle"><input id="audio" type="checkbox">同时分享声音</label>
-      <p>所选来源支持声音时，在 Chrome 的共享窗口中勾选音频。</p></div>
-      <button id="start" class="action primary">${icon("up")}开始投屏</button>
-      <div class="notice" id="feedback" role="status" hidden></div></section>`);
+  workspace("发送屏幕", "设置通道后，在 Chrome 中选择要共享的屏幕、窗口或标签页。", `
+    <form class="setup-panel" method="post" novalidate>
+      <aside class="channel-preview" aria-label="通道预览">
+        <h2>${icon("eye")}接收端预览</h2>
+        <div class="preview-art" aria-hidden="true">
+          <div class="preview-window"><span></span><div class="preview-wallpaper"><i></i></div></div>
+          <div class="preview-signal">${icon("up")}</div>
+        </div>
+        <div class="preview-caption"><strong id="preview-name" dir="auto">自动命名的通道</strong>
+          <span>${icon("lock")}凭密码加入</span></div>
+      </aside>
+      <div class="setup-controls">
+        <h2>准备投屏</h2>
+        <div class="setup-field"><label for="room-name">通道名称</label>
+          <input id="room-name" class="text-input" type="text" autocomplete="off" dir="auto"
+            placeholder="留空自动命名" aria-describedby="name-hint">
+          <p id="name-hint">最多 32 个字符，在接收端公开显示。</p>
+        </div>
+        <div class="setup-field"><label for="room-password">观看密码</label>
+          <div class="password-entry"><input id="room-password" class="text-input" type="password"
+            autocomplete="new-password" spellcheck="false" autocapitalize="none" aria-describedby="password-hint"
+            placeholder="留空自动生成 8 位数字">
+            <button class="input-action" id="toggle-password" type="button" aria-label="显示密码" aria-controls="room-password">${icon("eye")}</button></div>
+          <p id="password-hint">自设密码为 6 至 64 个字符，可使用中文和空格。</p>
+        </div>
+        <label class="sound-row">
+          <span class="sound-icon" aria-hidden="true">${icon("sound")}</span>
+          <span class="sound-copy"><strong>同时分享声音</strong>
+          <span id="sound-hint">在 Chrome 中勾选来源音频。</span></span>
+          <input id="audio" type="checkbox" role="switch" aria-label="同时分享声音" aria-describedby="sound-hint">
+        </label>
+        <button id="start" class="action primary start-action" type="submit">${icon("up")}开始投屏${icon("arrow")}</button>
+        <div class="notice" id="feedback" role="status" hidden></div>
+      </div></form>`);
+  const form = app.querySelector(".setup-panel");
   const start = document.getElementById("start");
   const audio = document.getElementById("audio");
+  const nameField = document.getElementById("room-name");
+  const passwordField = document.getElementById("room-password");
+  const toggle = document.getElementById("toggle-password");
   const feedback = document.getElementById("feedback");
+  const previewName = document.getElementById("preview-name");
+  const hidePassword = bindPasswordToggle(passwordField, toggle);
   notice(feedback, message);
-  start.addEventListener("click", async () => {
+  form.oninput = event => {
+    const field = event.target;
+    if (field === nameField) {
+      const displayName = nameError(field.value) ? "" : field.value.trim();
+      previewName.textContent = displayName || "自动命名的通道";
+    }
+    if (field.getAttribute("aria-invalid") === "true") {
+      field.removeAttribute("aria-invalid");
+      field.removeAttribute("aria-errormessage");
+      notice(feedback);
+    }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (start.disabled) return;
+    const name = nameField.value.trim();
+    const password = passwordField.value;
+    const invalidName = nameError(nameField.value);
+    const invalidPassword = password && passwordError(password);
+    if (invalidName || invalidPassword) {
+      const field = invalidName ? nameField : passwordField;
+      field.setAttribute("aria-invalid", "true");
+      field.setAttribute("aria-errormessage", "feedback");
+      notice(feedback, invalidName || invalidPassword, true);
+      field.focus();
+      return;
+    }
+    hidePassword();
     const capture = captureScreen({ audio: audio.checked });
-    start.disabled = audio.disabled = true;
+    for (const control of form.elements) control.disabled = true;
     notice(feedback, "请在 Chrome 中选择要共享的内容。");
     try {
       const stream = await capture;
@@ -77,42 +168,44 @@ function sender(message = "") {
         return;
       }
       notice(feedback, "正在建立投屏通道…");
-      const room = await publishScreen(stream, { signal, onEnd: reason => {
-        if (!signal.aborted) sender(reason);
-      } });
+      const room = await publishScreen(stream, {
+        ...(name && { name }), ...(password && { password }), signal,
+        onEnd: reason => { if (!signal.aborted) sender(reason); },
+      });
       if (!signal.aborted) broadcasting(room, signal);
     } catch (error) {
       if (signal.aborted) return;
-      start.disabled = audio.disabled = false;
+      for (const control of form.elements) control.disabled = false;
       notice(feedback, messageFor(error, "无法开始投屏，请重试。"), true);
     }
-  });
+  };
 }
 
 function broadcasting(room, signal) {
-  workspace("正在投屏", "将通道名称和观看口令发给接收端，并保持此页打开。", `
-    <section class="panel"><div class="panel-heading"><h2 id="channel-name"></h2><span class="status">正在共享</span></div>
-      <div class="config-block"><h3>观看口令</h3><div class="credential"><output class="code" id="code">••••••••</output>
-      <button class="action secondary" id="reveal" aria-pressed="false">显示口令</button>
-      <button class="action secondary" id="copy">${icon("copy")}复制口令</button></div>
+  workspace("正在投屏", "将通道名称和观看密码告诉接收端，并保持此页打开。", `
+    <section class="panel live-panel"><div class="panel-heading"><div><h2 id="channel-name" dir="auto"></h2><p id="channel-id" class="room-id"></p></div><span class="status">正在共享</span></div>
+      <div class="config-block"><h3>观看密码</h3><div class="credential"><output class="code" id="code">••••••••</output>
+      <button class="action secondary" id="reveal" aria-pressed="false">显示密码</button>
+      <button class="action secondary" id="copy">${icon("copy")}复制密码</button></div>
       <div class="notice" id="feedback" role="status" hidden></div></div>
       <button class="action danger" id="end">${icon("stop")}结束投屏</button></section>`);
   document.getElementById("channel-name").textContent = room.name;
+  document.getElementById("channel-id").textContent = `通道编号 ${room.id.slice(0, 8)}`;
   const reveal = document.getElementById("reveal");
   const code = document.getElementById("code");
   reveal.onclick = () => {
     const show = reveal.getAttribute("aria-pressed") === "false";
     reveal.setAttribute("aria-pressed", String(show));
-    reveal.textContent = show ? "隐藏口令" : "显示口令";
+    reveal.textContent = show ? "隐藏密码" : "显示密码";
     code.textContent = show ? room.password : "••••••••";
   };
   const feedback = document.getElementById("feedback");
   document.getElementById("copy").onclick = async () => {
     try {
       await navigator.clipboard.writeText(room.password);
-      if (!signal.aborted) notice(feedback, "观看口令已复制。");
+      if (!signal.aborted) notice(feedback, "观看密码已复制。");
     } catch {
-      if (!signal.aborted) notice(feedback, "浏览器未允许复制。请点击显示口令，手动复制。", true);
+      if (!signal.aborted) notice(feedback, "浏览器未允许复制。请点击显示密码，手动复制。", true);
     }
   };
   document.getElementById("end").onclick = async () => {
@@ -125,7 +218,7 @@ function broadcasting(room, signal) {
 
 function receiver(message = "") {
   const signal = startView();
-  workspace("接收投屏", "选择发送者提供的通道，然后输入观看口令。", `
+  workspace("接收投屏", "选择发送者提供的通道，然后输入观看密码。", `
     <div class="notice" id="feedback" role="status" hidden></div>
     <section class="panel"><div class="panel-heading"><h2>在线通道</h2>
       <button class="action secondary" id="refresh">${icon("refresh")}刷新</button></div>
@@ -171,6 +264,8 @@ function renderRooms(list, channels) {
     return;
   }
   const focusedRoom = document.activeElement?.dataset.roomId;
+  const counts = new Map();
+  for (const room of channels) counts.set(room.name, (counts.get(room.name) || 0) + 1);
   list.replaceChildren();
   for (const room of channels) {
     const row = document.createElement("button");
@@ -179,7 +274,15 @@ function renderRooms(list, channels) {
     row.dataset.roomId = room.id;
     row.disabled = room.viewers >= room.maxViewers;
     row.innerHTML = `<span class="list-label">${icon("screen")}<strong></strong></span><span class="list-info"><span></span>${icon("arrow")}</span>`;
-    row.querySelector("strong").textContent = room.name;
+    const title = row.querySelector("strong");
+    title.textContent = room.name;
+    title.dir = "auto";
+    if (counts.get(room.name) > 1) {
+      const idLabel = document.createElement("span");
+      idLabel.className = "room-id";
+      idLabel.textContent = `通道编号 ${room.id.slice(0, 8)}`;
+      title.append(idLabel);
+    }
     row.querySelector(".list-info span").textContent = row.disabled ? "通道已满" : `${room.viewers} 人观看`;
     row.onclick = () => joinForm(room);
     list.append(row);
@@ -189,10 +292,11 @@ function renderRooms(list, channels) {
 
 function joinForm(room) {
   const signal = startView();
-  workspace("加入通道", "输入发送端提供的 8 位观看口令。", `
-    <form class="panel"><h2 id="join-name"></h2>
-      <label class="field-label" for="password">观看口令</label>
-      <input id="password" type="password" name="password" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" required autocomplete="one-time-code" title="请输入 8 位数字口令">
+  workspace("加入通道", "输入发送端提供的观看密码。", `
+    <form class="panel join-panel" method="post" novalidate><h2 id="join-name" dir="auto"></h2>
+      <label class="field-label" for="password">观看密码</label>
+      <div class="password-entry"><input id="password" class="text-input" type="password" required autocomplete="off" spellcheck="false" autocapitalize="none">
+        <button id="show-join-password" class="input-action" type="button" aria-label="显示密码" aria-controls="password">${icon("eye")}</button></div>
       <div class="actions"><button class="action primary" type="submit">${icon("full")}全屏观看</button>
       <button type="button" class="action secondary" id="return-list">返回通道列表</button></div>
       <div class="notice" id="feedback" role="alert" hidden></div></form>
@@ -204,6 +308,7 @@ function joinForm(room) {
   document.getElementById("join-name").textContent = room.name;
   const form = app.querySelector("form");
   const field = document.getElementById("password");
+  const hidePassword = bindPasswordToggle(field, document.getElementById("show-join-password"));
   const viewer = document.getElementById("viewer");
   const video = viewer.querySelector("video");
   const status = viewer.querySelector(".viewer-message");
@@ -275,11 +380,25 @@ function joinForm(room) {
       status.hidden = false;
     }
   };
+  field.oninput = () => {
+    field.removeAttribute("aria-invalid");
+    field.removeAttribute("aria-errormessage");
+    notice(feedback);
+  };
   field.focus({ preventScroll: true });
   form.onsubmit = async event => {
     event.preventDefault();
     if (form.hidden) return;
     const password = field.value;
+    const error = password ? passwordError(password) : "请输入观看密码。";
+    if (error) {
+      field.setAttribute("aria-invalid", "true");
+      field.setAttribute("aria-errormessage", "feedback");
+      notice(feedback, error, true);
+      field.focus();
+      return;
+    }
+    hidePassword();
     field.value = "";
     form.hidden = true;
     viewer.hidden = false;
@@ -306,6 +425,10 @@ function joinForm(room) {
       viewer.hidden = true;
       exitExpanded();
       form.hidden = false;
+      if (error.status === 403) {
+        field.setAttribute("aria-invalid", "true");
+        field.setAttribute("aria-errormessage", "feedback");
+      }
       notice(feedback, messageFor(error, "无法加入通道，请重试。"), true);
       field.focus();
     }
