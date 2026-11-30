@@ -54,6 +54,12 @@ CHECK_COLORS = """async () => {
 
 async def run(url):
     executable = os.getenv("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
+    if not executable and os.name == "nt":
+        for directory in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            candidate = Path(os.getenv(directory, "")) / "Google/Chrome/Application/chrome.exe"
+            if candidate.is_file():
+                executable = str(candidate)
+                break
     if not executable:
         raise RuntimeError("Install Chromium or set CHROME_BIN")
     async with async_playwright() as pw:

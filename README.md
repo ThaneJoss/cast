@@ -44,4 +44,4 @@ python -m pip install playwright
 python tests/browser-smoke.py https://cast.thanejoss.com
 ```
 
-也可在 GitHub Actions 中手动运行「线上投屏验收」。这个工作流使用托管 runner 自带的 Chrome 访问生产域名，只共享自动生成的测试动画。
+也可在 GitHub Actions 中手动运行「线上投屏验收」。这个工作流使用 Windows 和 Linux 托管 runner 自带的 Chrome 访问生产域名，只共享自动生成的测试动画。
