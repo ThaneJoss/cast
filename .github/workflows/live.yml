@@ -42,4 +42,4 @@ jobs:
           echo '10ae4e05d9f01a8b646dd2ccc2ac1135e597c472abe5be71552aae7d8a35e2ac  chrome75.zip' | sha256sum --check
           unzip -q chrome75.zip
       - name: 验证旧引擎可以打开正式投屏页面
-        run: python tests/legacy-startup.py "$RUNNER_TEMP/chrome-linux/chrome" https://cast.thanejoss.com
+        run: node tests/legacy-startup.mjs "$RUNNER_TEMP/chrome-linux/chrome" https://cast.thanejoss.com
