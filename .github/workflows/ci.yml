@@ -1,0 +1,49 @@
+name: CI
+'on':
+  pull_request: {}
+  push:
+    branches:
+    - main
+  workflow_dispatch: {}
+  merge_group:
+    types:
+    - checks_requested
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  ci:
+    name: CI
+    uses: ThaneJoss/github-ci/.github/workflows/ci.yml@main
+    with:
+      profile: node
+      node-version: '24'
+      package-manager: npm
+      lockfile: package-lock.json
+      test-command: npm test
+      build-command: npm run build
+  gate:
+    name: Gate
+    if: ${{ always() }}
+    needs:
+    - ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+    - name: Require successful quality completion
+      env:
+        CI_RESULT: ${{ needs.ci.result }}
+        QUALITY_PASSED: ${{ needs.ci.outputs.quality-passed }}
+      run: |
+        if [[ "$CI_RESULT" != success || "$QUALITY_PASSED" != true ]]; then
+          printf 'Quality gate failed: result=%s completed=%s\n' "$CI_RESULT" "$QUALITY_PASSED" >&2
+          exit 1
+        fi
+        printf 'Quality gate passed.\n'
+    - name: Reject a cancelled run
+      if: ${{ cancelled() }}
+      run: |
+        exit 1
