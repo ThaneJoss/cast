@@ -1,0 +1,38 @@
+# 投屏台
+
+用 Windows Chrome 共享屏幕、窗口或标签页，在另一台电脑的 Chrome 或 Edge 中凭口令全屏观看。发送端上传一路 WebRTC 媒体，Cloudflare Realtime SFU 为每个接收端转发。双方可以使用不同网络。
+
+**访问 [cast.thanejoss.com](https://cast.thanejoss.com)**
+
+1. 在发送设备上选择「发送屏幕」，点击开始投屏，在 Chrome 的原生选择器中授权共享。需要声音时，启用共享来源音频，并在选择器中选择支持音频的来源。
+2. 把页面显示的通道名和本次 8 位口令告诉对方。每条通道最多同时容纳 5 台接收设备。采集目标为 1080p、30 帧，实际清晰度和帧率取决于来源和网络。
+3. 接收端选择通道，输入口令并点击全屏观看。浏览器拒绝全屏时仍可在网页内观看。
+4. 发送端可以从网页或浏览器的共享栏结束投屏。结束时通道下线，观看凭据失效。意外断线通过最长 60 秒的租约清理。
+
+## 运行与验证
+
+需要 Node.js 24.22 或更高的 24.x 版本。安装依赖后，将开发专用的 Realtime SFU 应用凭据填入本地的 `.dev.vars`。
+
+```sh
+npm ci
+cp .dev.vars.example .dev.vars
+npm run dev
+```
+
+本机可以从 localhost 打开开发地址。远端访问屏幕采集需要 HTTPS。
+
+```sh
+npm test
+npm run build
+```
+
+测试在本地 Workers 运行时中执行，SFU 请求使用可控的测试服务。生产构建会同时检查 Worker、Durable Object 绑定与静态资源的部署产物。
+
+## 架构与发布
+
+- `public/` 包含浏览器界面、屏幕采集与 WebRTC 协商。媒体直接通过 WebRTC 传入 SFU，再转发给已获准的接收端。
+- `src/server/` 校验口令和会话权限、代办 SFU 信令。每个通道有独立的 Room Durable Object，Directory 维护已上线通道的目录。网站不录制或保存媒体。
+- `SFU_APP_ID` 和 `SFU_APP_SECRET` 作为 Worker secrets 配置。测试使用独立凭据，运行日志和仓库中不应出现观看口令、会话令牌或服务密钥。
+- 功能分支通过中文 PR 合入 `main`。GitHub Actions 调用 [ThaneJoss/github-ci](https://github.com/ThaneJoss/github-ci) 运行测试和生产构建。Cloudflare Workers Builds 跟踪 `main`，运行 `npm ci && npm test && npm run build`，成功后执行 `npm run deploy` 发布同一份构建产物。
+
+Realtime 按接收端出站流量计量。以平均 4 Mbps 计算，每台接收设备观看一小时约产生 1.8 GB 流量。[Realtime 定价](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)
