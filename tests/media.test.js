@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { publishScreen, watchRoom } from "../public/media.js";
+import { listRooms, publishScreen, watchRoom } from "../src/client/media.js";
 
 function supplyBrowser(t, peer) {
   const globals = {
@@ -49,7 +49,7 @@ test("a cancelled join releases a late seat exactly once without applying its of
   assert.equal(peer.setRemoteDescription.mock.callCount(), 0);
 });
 
-async function startPublication(t, options = {}) {
+async function startPublication(t, options = {}, iceOnly = false) {
   const tracks = ["video", "audio"].map(kind => Object.assign(new EventTarget(), {
     kind, readyState: "live", stop: t.mock.fn(),
   }));
@@ -60,9 +60,17 @@ async function startPublication(t, options = {}) {
     iceGatheringState: "complete", connectionState: "connected",
     addTransceiver: t.mock.fn(track => ({ mid: track.kind === "video" ? "v2" : "a5", sender: { track } })),
     createOffer: () => ({ type: "offer", sdp: "initial offer" }),
-    setLocalDescription() { this.localDescription = { toJSON: () => gathered }; },
+    setLocalDescription() { this.localDescription = gathered; },
     setRemoteDescription: t.mock.fn(), close: t.mock.fn(),
   });
+  if (iceOnly) {
+    delete peer.connectionState;
+    peer.iceConnectionState = "checking";
+    peer.setRemoteDescription = () => setImmediate(() => {
+      peer.iceConnectionState = "completed";
+      peer.dispatchEvent(new Event("iceconnectionstatechange"));
+    });
+  }
   supplyBrowser(t, peer);
   const calls = [];
   const leave = Promise.withResolvers();
@@ -130,3 +138,42 @@ for (const [label, options, expected] of [
     assert.deepEqual(settings, expected);
   });
 }
+
+test("an ICE-only peer can connect using a local SDP without toJSON", async (t) => {
+  const { peer, publication, leave, calls } = await startPublication(t, {}, true);
+  assert.equal(peer.iceConnectionState, "completed");
+  assert.ok(calls.some(call => call.path.endsWith("/ready")));
+  leave.resolve(Response.json({ ok: true }));
+  assert.equal(await publication.stop(), true);
+});
+
+test("discovery cancels and times out with WebView 75's minimal AbortController contract", async (t) => {
+  class LegacySignal extends EventTarget { aborted = false; }
+  class LegacyController {
+    signal = new LegacySignal();
+    abort() {
+      if (this.signal.aborted) return;
+      this.signal.aborted = true;
+      this.signal.dispatchEvent(new Event("abort"));
+    }
+  }
+  for (const [key, value] of [["AbortController", LegacyController], ["AbortSignal", LegacySignal]]) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => Object.defineProperty(globalThis, key, original));
+  }
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const controller = new LegacyController();
+  const remove = t.mock.method(controller.signal, "removeEventListener");
+  t.mock.method(globalThis, "fetch", async (path, { signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("fetch aborted")));
+  }));
+  const cancelled = listRooms({ signal: controller.signal });
+  controller.abort();
+  await assert.rejects(cancelled, { name: "AbortError" });
+  assert.equal(remove.mock.callCount(), 1);
+
+  const timedOut = listRooms();
+  t.mock.timers.tick(15_000);
+  await assert.rejects(timedOut, /服务响应超时/);
+});

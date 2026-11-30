@@ -2,8 +2,18 @@ const apiRoot = "/api/channels";
 const abortError = () => new DOMException("操作已取消", "AbortError");
 
 async function request(path, { body, token, signal, keepalive = false } = {}) {
-  const timeout = AbortSignal.timeout(15_000);
+  if (signal?.aborted) throw signal.reason ?? abortError();
+  // Android WebView 75 supports AbortController but lacks AbortSignal.any and timeout.
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal?.addEventListener("abort", cancel);
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    cancel();
+  }, 15_000);
   let response;
+  let data;
   try {
     response = await fetch(path, {
       method: body === undefined ? "GET" : "POST",
@@ -14,14 +24,17 @@ async function request(path, { body, token, signal, keepalive = false } = {}) {
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
       keepalive,
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: controller.signal,
     });
+    data = await response.json().catch(() => null);
   } catch {
-    signal?.throwIfAborted();
-    throw new Error(timeout.aborted ? "服务响应超时，请重试。" : "无法连接投屏服务，请检查网络。");
+    if (!controller.signal.aborted) throw new Error("无法连接投屏服务，请检查网络。");
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", cancel);
   }
-
-  const data = await response.json().catch(() => null);
+  if (signal?.aborted) throw signal.reason ?? abortError();
+  if (timedOut) throw new Error("服务响应超时，请重试。");
   if (!response.ok || !data) {
     const error = new Error(data?.error || "投屏服务暂时不可用，请重试。");
     error.status = response.status;
@@ -94,14 +107,17 @@ export async function publishScreen(stream, options = {}) {
 }
 
 export async function watchRoom(id, password, options = {}) {
+  if (typeof MediaStream !== "function" || typeof RTCPeerConnection !== "function") {
+    throw new Error("当前浏览器不支持实时视频，请使用支持 WebRTC 的浏览器打开。");
+  }
   const stream = new MediaStream();
   const session = new MediaSession(stream, options);
   try {
     const pc = await session.createConnection();
-    pc.addEventListener("track", ({ track }) => {
+    session.listen(pc, "track", ({ track }) => {
       stream.addTrack(track);
       if (track.kind === "video") session.watchVideo(track, "投屏已结束。");
-    }, { signal: session.signal });
+    });
     const subscription = await session.allocate(`${apiRoot}/${encodeURIComponent(id)}/join`, { password }, id);
     await pc.setRemoteDescription(subscription.sessionDescription);
     const answer = await session.localDescription(await pc.createAnswer());
@@ -122,29 +138,42 @@ class MediaSession {
     this.onEnd = onEnd;
     this.controller = new AbortController();
     this.signal = this.controller.signal;
+    this.listeners = [];
     this.stop = () => this.close();
-    window.addEventListener("pagehide", this.stop, { signal: this.signal });
-    signal?.addEventListener("abort", this.stop, { signal: this.signal });
+    this.listen(window, "pagehide", this.stop);
+    if (signal) this.listen(signal, "abort", this.stop);
     if (signal?.aborted) this.stop();
+  }
+
+  listen(target, event, listener) {
+    if (this.signal.aborted) return;
+    target.addEventListener(event, listener);
+    this.listeners.push(() => target.removeEventListener(event, listener));
+  }
+
+  checkOpen() {
+    if (this.signal.aborted) throw this.endReason;
   }
 
   async createConnection() {
     const { iceServers } = await request("/api/ice", { signal: this.signal });
-    this.signal.throwIfAborted();
+    this.checkOpen();
     this.pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
-    this.pc.addEventListener("connectionstatechange", () => {
+    this.stateEvent = "connectionState" in this.pc ? "connectionstatechange" : "iceconnectionstatechange";
+    this.listen(this.pc, this.stateEvent, () => {
       clearTimeout(this.disconnectTimer);
-      if (this.pc.connectionState === "failed") this.close(new Error("媒体连接失败，请重新连接。"));
-      if (this.pc.connectionState === "disconnected") {
+      const state = this.pc.connectionState ?? this.pc.iceConnectionState;
+      if (state === "failed") this.close(new Error("媒体连接失败，请重新连接。"));
+      if (state === "disconnected") {
         // A temporary loss of connectivity can recover without renegotiation.
         this.disconnectTimer = setTimeout(() => this.close(new Error("媒体连接已中断。")), 12_000);
       }
-    }, { signal: this.signal });
+    });
     return this.pc;
   }
 
   watchVideo(track, message) {
-    track.addEventListener("ended", () => this.close(new Error(message)), { signal: this.signal });
+    this.listen(track, "ended", () => this.close(new Error(message)));
   }
 
   async localDescription(description) {
@@ -152,16 +181,19 @@ class MediaSession {
     // SFU signaling has no trickle endpoint. Include gathered candidates, and let ICE
     // proceed with the available interfaces if a STUN or TURN server is unreachable.
     await this.waitForState("icegatheringstatechange", () => this.pc.iceGatheringState === "complete", 3_000);
-    return this.pc.localDescription.toJSON();
+    const { type, sdp } = this.pc.localDescription;
+    return { type, sdp };
   }
 
   waitForConnection() {
-    return this.waitForState("connectionstatechange", () => this.pc.connectionState === "connected",
-      25_000, "无法建立媒体连接，请检查网络后重试。");
+    return this.waitForState(this.stateEvent, () => {
+      const state = this.pc.connectionState ?? this.pc.iceConnectionState;
+      return state === "connected" || state === "completed";
+    }, 25_000, "无法建立媒体连接，请检查网络后重试。");
   }
 
   waitForState(eventName, isReady, timeout, timeoutMessage) {
-    this.signal.throwIfAborted();
+    this.checkOpen();
     if (isReady()) return;
     return new Promise((resolve, reject) => {
       const finish = error => {
@@ -172,7 +204,7 @@ class MediaSession {
         else resolve();
       };
       const check = () => { if (isReady()) finish(); };
-      const abort = () => finish(this.signal.reason);
+      const abort = () => finish(this.endReason);
       const timer = setTimeout(() => finish(timeoutMessage && new Error(timeoutMessage)), timeout);
       this.pc.addEventListener(eventName, check);
       this.signal.addEventListener("abort", abort, { once: true });
@@ -180,7 +212,7 @@ class MediaSession {
   }
 
   async allocate(path, body, id) {
-    this.signal.throwIfAborted();
+    this.checkOpen();
     // Even after a local cancel, collect the in-flight allocation so we can release
     // its seat using the bearer token returned by the server.
     const result = await request(path, { body });
@@ -188,7 +220,7 @@ class MediaSession {
     this.token = result.token;
     if (this.signal.aborted) {
       this.release();
-      this.signal.throwIfAborted();
+      this.checkOpen();
     }
     return result;
   }
@@ -198,7 +230,7 @@ class MediaSession {
   }
 
   startHeartbeats() {
-    this.signal.throwIfAborted();
+    this.checkOpen();
     this.active = true;
     let lastSuccess = Date.now();
     const refresh = async () => {
@@ -236,7 +268,10 @@ class MediaSession {
 
   close(error) {
     if (this.signal.aborted) return this.released;
-    this.controller.abort(error ?? abortError());
+    this.endReason = error ?? abortError();
+    this.controller.abort(this.endReason);
+    for (const removeListener of this.listeners) removeListener();
+    this.listeners.length = 0;
     clearTimeout(this.heartbeatTimer);
     clearTimeout(this.disconnectTimer);
     this.pc?.close();
@@ -249,7 +284,7 @@ class MediaSession {
   failSetup(error) {
     // A stopped capture can make a pending WebRTC method reject with InvalidStateError.
     // Preserve the original reason so callers distinguish a cancellation from an outage.
-    const cause = this.signal.aborted ? this.signal.reason : error;
+    const cause = this.signal.aborted ? this.endReason : error;
     this.close();
     throw cause;
   }
