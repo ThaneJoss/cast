@@ -49,7 +49,7 @@ test("a cancelled join releases a late seat exactly once without applying its of
   assert.equal(peer.setRemoteDescription.mock.callCount(), 0);
 });
 
-test("publish sends the gathered SDP with both track mids and ends the shared capture once", async (t) => {
+async function startPublication(t) {
   const tracks = ["video", "audio"].map(kind => Object.assign(new EventTarget(), {
     kind, readyState: "live", stop: t.mock.fn(),
   }));
@@ -65,34 +65,55 @@ test("publish sends the gathered SDP with both track mids and ends the shared ca
   });
   supplyBrowser(t, peer);
   const calls = [];
+  const leave = Promise.withResolvers();
   t.mock.method(globalThis, "fetch", async (path, init) => {
     calls.push({ path, init });
     if (path === "/api/ice") return Response.json({ iceServers: [] });
     if (path === "/api/channels") return Response.json({
       id: "channel-2", name: "投屏", password: "12345678", token: "owner", sessionDescription: answer,
     });
+    if (path.endsWith("/leave")) return leave.promise;
     return Response.json({ ok: true });
   });
 
   const onEnd = t.mock.fn();
   const publication = await publishScreen(stream, { onEnd });
-  try {
-    const directions = peer.addTransceiver.mock.calls.map(({ arguments: [, init] }) => init.direction);
-    assert.deepEqual(directions, ["sendonly", "sendonly"]);
-    assert.deepEqual(JSON.parse(calls[1].init.body), {
-      sessionDescription: gathered, tracks: [{ mid: "v2", kind: "video" }, { mid: "a5", kind: "audio" }],
-    });
-    assert.deepEqual(peer.setRemoteDescription.mock.calls[0].arguments, [answer]);
-    tracks[0].dispatchEvent(new Event("ended"));
-    assert.equal(onEnd.mock.callCount(), 1);
-  } finally {
-    await publication.stop();
-  }
+  t.after(() => {
+    leave.resolve(Response.json({ ok: true }));
+    return publication.stop();
+  });
+  return { peer, tracks, calls, publication, onEnd, leave, gathered, answer };
+}
+
+test("publish sends both track mids, stops capture immediately and confirms the server acknowledgement", async (t) => {
+  const { peer, tracks, calls, publication, onEnd, leave, gathered, answer } = await startPublication(t);
+  const directions = peer.addTransceiver.mock.calls.map(({ arguments: [, init] }) => init.direction);
+  assert.deepEqual(directions, ["sendonly", "sendonly"]);
+  assert.deepEqual(JSON.parse(calls[1].init.body), {
+    sessionDescription: gathered, tracks: [{ mid: "v2", kind: "video" }, { mid: "a5", kind: "audio" }],
+  });
+  assert.deepEqual(peer.setRemoteDescription.mock.calls[0].arguments, [answer]);
+
+  const closing = publication.stop();
+  assert.equal(publication.stop(), closing);
+  assert.equal(peer.close.mock.callCount(), 1);
+  for (const track of tracks) assert.equal(track.stop.mock.callCount(), 1);
+  assert.equal(onEnd.mock.callCount(), 0);
+  leave.resolve(Response.json({ ok: true }));
+  assert.equal(await closing, true);
 
   assert.deepEqual(calls.map(call => call.path),
     ["/api/ice", "/api/channels", "/api/channels/channel-2/ready", "/api/channels/channel-2/leave"]);
   assert.equal(calls[2].init.headers.Authorization, "Bearer owner");
   assert.equal(calls[3].init.headers.Authorization, "Bearer owner");
-  assert.equal(peer.close.mock.callCount(), 1);
+});
+
+test("a failed leave after Chrome stops sharing reports an unconfirmed close without retrying", async (t) => {
+  const { tracks, calls, publication, onEnd, leave } = await startPublication(t);
+  tracks[0].dispatchEvent(new Event("ended"));
+  assert.equal(onEnd.mock.callCount(), 1);
+  leave.resolve(Response.json({ error: "通道服务暂时不可用。" }, { status: 503 }));
+  assert.equal(await publication.stop(), false);
+  assert.equal(calls.filter(call => call.path.endsWith("/leave")).length, 1);
   for (const track of tracks) assert.equal(track.stop.mock.callCount(), 1);
 });

@@ -25,6 +25,7 @@ async function request(path, { body, token, signal, keepalive = false } = {}) {
   if (!response.ok || !data) {
     const error = new Error(data?.error || "投屏服务暂时不可用，请重试。");
     error.status = response.status;
+    error.code = data?.code;
     throw error;
   }
   return data;
@@ -223,7 +224,10 @@ class MediaSession {
       // On page exit the server lease is the fallback if delivery cannot finish.
       this.released = request(`${this.channelPath}/leave`, {
         token: this.token, body: {}, keepalive: true,
-      }).catch(() => {});
+      }).then(
+        result => result.ok === true,
+        error => error.status === 404 && error.code === "CHANNEL_GONE",
+      );
     }
     return this.released;
   }

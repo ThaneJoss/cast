@@ -113,6 +113,7 @@ async def run(url):
                 print(json.dumps({"viewer": index + 1, "media": media}, ensure_ascii=False), flush=True)
 
             await sender.get_by_role("button", name="结束投屏").click()
+            await sender.get_by_text("投屏已结束。", exact=True).wait_for(timeout=20000)
             for page in viewers:
                 await page.get_by_role("heading", name="在线通道", exact=True).wait_for(timeout=45000)
                 await page.get_by_role("button", name=room, exact=False).wait_for(state="detached")

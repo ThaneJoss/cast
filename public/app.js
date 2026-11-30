@@ -115,9 +115,11 @@ function broadcasting(room, signal) {
       if (!signal.aborted) notice(feedback, "浏览器未允许复制。请点击显示口令，手动复制。", true);
     }
   };
-  document.getElementById("end").onclick = () => {
-    room.stop();
-    sender("投屏已结束。");
+  document.getElementById("end").onclick = async () => {
+    const closing = room.stop();
+    workspace("正在结束投屏", "本机已停止共享，正在确认通道已关闭。", "");
+    const confirmed = await closing;
+    if (!signal.aborted) sender(confirmed ? "投屏已结束。" : "本机已停止共享。通道关闭状态暂时无法确认，最迟约 60 秒后会自动下线。");
   };
 }
 
