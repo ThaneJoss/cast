@@ -33,7 +33,7 @@ npm run build
 - `public/` 包含浏览器界面、屏幕采集与 WebRTC 协商。媒体直接通过 WebRTC 传入 SFU，再转发给已获准的接收端。
 - `src/server/` 校验口令和会话权限、代办 SFU 信令。每个通道有独立的 Room Durable Object，Directory 维护已上线通道的目录。网站不录制或保存媒体。
 - `SFU_APP_ID` 和 `SFU_APP_SECRET` 作为 Worker secrets 配置。测试使用独立凭据，运行日志和仓库中不应出现观看口令、会话令牌或服务密钥。
-- 功能分支通过中文 PR 合入 `main`。GitHub Actions 调用 [ThaneJoss/github-ci](https://github.com/ThaneJoss/github-ci) 运行测试和生产构建。Cloudflare Workers Builds 跟踪 `main`，运行 `npm ci && npm test && npm run build`，成功后执行 `npm run deploy` 发布同一份构建产物。
+- 功能分支通过中文 PR 合入 `main`。GitHub Actions 调用 [ThaneJoss/github-ci](https://github.com/ThaneJoss/github-ci) 运行测试和生产构建。生产发布由维护者控制。在已授权的 Cloudflare 环境中运行 `npm ci && npm test && npm run build`，再执行 `npm run deploy` 上传刚验证的构建产物。如果在 Workers 控制台连接 GitHub，选择 `main`，使用相同的构建、部署命令。
 
 Realtime 按接收端出站流量计量。以平均 4 Mbps 计算，每台接收设备观看一小时约产生 1.8 GB 流量。[Realtime 定价](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)
 
@@ -43,3 +43,5 @@ Realtime 按接收端出站流量计量。以平均 4 Mbps 计算，每台接收
 python -m pip install playwright
 python tests/browser-smoke.py https://cast.thanejoss.com
 ```
+
+也可在 GitHub Actions 中手动运行「线上投屏验收」。这个工作流使用托管 runner 自带的 Chrome 访问生产域名，只共享自动生成的测试动画。
