@@ -49,7 +49,7 @@ test("a cancelled join releases a late seat exactly once without applying its of
   assert.equal(peer.setRemoteDescription.mock.callCount(), 0);
 });
 
-async function startPublication(t) {
+async function startPublication(t, options = {}) {
   const tracks = ["video", "audio"].map(kind => Object.assign(new EventTarget(), {
     kind, readyState: "live", stop: t.mock.fn(),
   }));
@@ -77,7 +77,7 @@ async function startPublication(t) {
   });
 
   const onEnd = t.mock.fn();
-  const publication = await publishScreen(stream, { onEnd });
+  const publication = await publishScreen(stream, { ...options, onEnd });
   t.after(() => {
     leave.resolve(Response.json({ ok: true }));
     return publication.stop();
@@ -117,3 +117,16 @@ test("a failed leave after Chrome stops sharing reports an unconfirmed close wit
   assert.equal(calls.filter(call => call.path.endsWith("/leave")).length, 1);
   for (const track of tracks) assert.equal(track.stop.mock.callCount(), 1);
 });
+
+for (const [label, options, expected] of [
+  ["custom name and exact password", { name: " 星图演示 ", password: " 会议42! " }, { name: "星图演示", password: " 会议42! " }],
+  ["custom name alone", { name: "演示 B", password: "" }, { name: "演示 B" }],
+  ["custom password alone", { name: "  ", password: "00123456" }, { password: "00123456" }],
+]) {
+  test(`channel creation sends ${label}`, async (t) => {
+    const { calls } = await startPublication(t, options);
+    const create = calls.find(call => call.path === "/api/channels");
+    const { sessionDescription, tracks, ...settings } = JSON.parse(create.init.body);
+    assert.deepEqual(settings, expected);
+  });
+}

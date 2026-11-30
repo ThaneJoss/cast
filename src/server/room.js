@@ -6,6 +6,7 @@ import { answer, closeTracks, createSession, publish, subscribe, validatePublica
 const gone = () => failure(404, "CHANNEL_GONE", "这个通道已结束，请返回列表。");
 const denied = () => failure(401, "INVALID_TOKEN", "连接已失效，请重新加入。");
 const encoder = new TextEncoder();
+const controlCharacters = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/u;
 
 export class Room {
   constructor(ctx, env) {
@@ -102,12 +103,16 @@ export class Room {
   }
 
   async create(id, body) {
+    const name = channelName(id, body.name);
+    const password = body.password === undefined || body.password === "" ? randomPassword() : body.password;
+    if (!validPassword(password)) {
+      throw failure(400, "INVALID_PASSWORD", "观看口令需为 6 至 64 个字符，不能全为空白或包含控制字符。");
+    }
     const publication = validatePublication(body.sessionDescription, body.tracks);
     const token = crypto.randomUUID();
-    const password = randomPassword();
     const now = Date.now();
     const room = {
-      id, name: `投屏 ${id.slice(0, 6).toUpperCase()}`, createdAt: now, viewers: [],
+      id, name, createdAt: now, viewers: [],
       publisher: { key: await digest(token), ready: false, expires: now + LEASE_MS, tracks: null },
       passwordMac: await this.signPassword(id, password),
       attempts: {}, cleanup: [], directorySync: null,
@@ -176,7 +181,7 @@ export class Room {
     }
     if (room.attempts[client]?.count >= 5 || room.attempts.total?.count >= 80) throw rateLimited();
     let matches = false;
-    if (typeof password === "string" && /^\d{8}$/.test(password)) {
+    if (validPassword(password)) {
       const actual = new Uint8Array(await this.signPassword(room.id, password));
       const expected = new Uint8Array(room.passwordMac);
       let difference = 0;
@@ -245,6 +250,22 @@ export class Room {
     }
     if (changed) await this.save(room);
   }
+}
+
+function channelName(id, input = "") {
+  const invalid = () => failure(400, "INVALID_NAME", "通道名称最多 32 个字符，不能含有换行或不可见的控制字符。");
+  if (typeof input !== "string" || controlCharacters.test(input)) throw invalid();
+  // Join controls are needed by emoji sequences and several writing systems.
+  if (/\p{Cf}/u.test(input.replace(/[\u200C\u200D]/g, ""))) throw invalid();
+  const name = input.trim();
+  if (!name) return `投屏 ${id.slice(0, 6).toUpperCase()}`;
+  if ([...name].length > 32 || /^[\s\p{Default_Ignorable_Code_Point}]+$/u.test(name)) throw invalid();
+  return name;
+}
+
+function validPassword(password) {
+  return typeof password === "string" && password.trim().length > 0 &&
+    !controlCharacters.test(password) && /^[\s\S]{6,64}$/u.test(password);
 }
 
 function randomPassword() {

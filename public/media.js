@@ -78,6 +78,8 @@ export async function publishScreen(stream, options = {}) {
     });
     const description = await session.localDescription(await pc.createOffer());
     const room = await session.allocate(apiRoot, {
+      name: options.name?.trim() || undefined,
+      password: options.password || undefined,
       sessionDescription: description,
       tracks: transceivers.map(({ mid, sender }) => ({ mid, kind: sender.track.kind })),
     });
