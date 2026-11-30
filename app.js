@@ -277,74 +277,229 @@ function renderRooms(list, channels) {
   }
 }
 
-function joinForm(room, joinError) {
+function joinForm(room, { error, passwordToRetry } = {}) {
   const signal = startView();
   workspace("加入通道", "输入发送端提供的观看密码。", `
     <form class="panel join-panel" method="post" novalidate><h2 id="join-name" dir="auto"></h2>
+      <div class="notice" id="feedback" role="alert" tabindex="-1" hidden></div>
       <label class="field-label" for="password">观看密码</label>
       <div class="password-entry"><input id="password" class="text-input" type="password" required autocomplete="off" spellcheck="false" autocapitalize="none">
         <button id="show-join-password" class="input-action" type="button" aria-label="显示密码" aria-controls="password">${icon("eye")}</button></div>
       <div class="actions"><button class="action primary" type="submit">${icon("full")}全屏观看</button>
-      <button type="button" class="action secondary" id="return-list">返回通道列表</button></div>
-      <div class="notice" id="feedback" role="alert" hidden></div></form>
-    <div class="viewer" id="viewer" role="region" aria-label="投屏播放器" tabindex="-1" hidden>
-      <video class="viewer-screen" aria-label="实时投屏" playsinline></video><div class="viewer-message" role="status">正在连接通道…</div>
+      <button type="button" class="action secondary" id="return-list">返回通道列表</button></div></form>
+    <div class="viewer waiting expanded" id="viewer" role="region" aria-label="投屏播放器" tabindex="-1" hidden>
+      <video class="viewer-screen" aria-label="实时投屏" playsinline></video>
+      <div class="viewer-message" role="status"><strong id="waiting-room" dir="auto"></strong><p id="connection-status"></p></div>
       <div class="tools"><div class="actions"><button class="action" id="play" hidden>${icon("play")}播放</button>
-      <button class="action" id="full">${icon("full")}<span>进入全屏</span></button></div>
+      <button class="action" id="retry-media" hidden>${icon("refresh")}重新连接</button>
+      <button class="action" id="full" hidden>${icon("full")}<span>进入全屏</span></button></div>
       <button class="action" id="leave">离开通道</button></div></div>`);
   document.getElementById("join-name").textContent = room.name;
+  document.getElementById("waiting-room").textContent = room.name;
   const form = app.querySelector("form");
   const field = document.getElementById("password");
   const hidePassword = bindPasswordToggle(field, document.getElementById("show-join-password"));
+  const feedback = document.getElementById("feedback");
   const viewer = document.getElementById("viewer");
   const video = viewer.querySelector("video");
-  const status = viewer.querySelector(".viewer-message");
-  const feedback = document.getElementById("feedback");
+  const message = viewer.querySelector(".viewer-message");
+  const status = document.getElementById("connection-status");
   const full = document.getElementById("full");
+  const retry = document.getElementById("retry-media");
   const play = document.getElementById("play");
+  const nativeFullscreen = typeof viewer.requestFullscreen === "function" && document.fullscreenEnabled !== false;
+  let session;
+  let reports;
+  let frameShown = false;
+  let nativeFullscreenSeen = false;
+  let userPlayNeeded = false;
+  let failed = false;
+  let noFrameTimer;
   let quietTimer;
-  let connected = false;
+  let frameCallback;
+  let attemptedPassword;
+
   function showControls() {
     viewer.classList.remove("quiet");
     clearTimeout(quietTimer);
-    if (connected && play.hidden && (document.fullscreenElement === viewer || viewer.classList.contains("expanded"))) {
+    if (frameShown && document.fullscreenElement === viewer) {
       quietTimer = setTimeout(() => viewer.classList.add("quiet"), 2800);
     }
   }
-  function leave(message = "") {
-    if (signal.aborted) return;
-    if (document.fullscreenElement === viewer) document.exitFullscreen().catch(() => {});
-    receiver(message);
+
+  function updateFullscreenControl() {
+    let label = document.fullscreenElement === viewer ? "退出全屏" : "进入全屏";
+    if (!nativeFullscreen) label = viewer.classList.contains("expanded") ? "退出铺满" : "铺满页面";
+    full.querySelector("span").textContent = label;
+    showControls();
   }
-  function enterFullscreen() {
-    function fillPage() {
-      if (signal.aborted || viewer.hidden) return;
-      viewer.classList.add("expanded");
-      full.querySelector("span").textContent = "退出铺满";
-      showControls();
+
+  function enterNativeFullscreen() {
+    // A host can reject fullscreen or keep the request pending. Page playback
+    // and its controls remain usable throughout the transition.
+    try {
+      Promise.resolve(viewer.requestFullscreen()).catch(() => {
+        if (!signal.aborted) updateFullscreenControl();
+      });
+    } catch {
+      updateFullscreenControl();
     }
-    if (!viewer.requestFullscreen) {
-      fillPage();
+  }
+
+  function firstFrame() {
+    if (signal.aborted || failed || frameShown || video.paused || video.readyState < 2 || !video.videoWidth) return;
+    frameShown = true;
+    clearTimeout(noFrameTimer);
+    viewer.classList.remove("waiting");
+    message.hidden = play.hidden = retry.hidden = true;
+    full.hidden = false;
+    updateFullscreenControl();
+    reports?.reportFirstFrame();
+    const pointerCanHover = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+    if (nativeFullscreen && pointerCanHover && navigator.userActivation?.isActive) enterNativeFullscreen();
+  }
+
+  function waitForFrame() {
+    clearTimeout(noFrameTimer);
+    if (!session || frameShown || failed || !play.hidden) return;
+    noFrameTimer = setTimeout(() => {
+      if (signal.aborted || frameShown || failed || !play.hidden) return;
+      reports?.reportNoFrame();
+      status.textContent = "媒体连接已建立，仍在等待画面。可以继续等待，或重新连接。";
+      retry.hidden = false;
+    }, 12000);
+  }
+
+  async function startVideo() {
+    play.hidden = true;
+    status.textContent = "正在等待投屏画面…";
+    waitForFrame();
+    try {
+      await video.play();
+      firstFrame();
+    } catch (cause) {
+      if (signal.aborted || failed || frameShown) return;
+      clearTimeout(noFrameTimer);
+      if (cause.name === "NotAllowedError") {
+        if (!userPlayNeeded) {
+          userPlayNeeded = true;
+          reports?.reportNeedsPlay();
+        }
+        status.textContent = "浏览器需要你确认播放。";
+        play.hidden = false;
+      } else {
+        status.textContent = "浏览器无法播放这个视频流，请重新连接。";
+        retry.hidden = false;
+      }
+    }
+  }
+
+  function attachStream(stream) {
+    if (signal.aborted || video.srcObject === stream) return;
+    viewer.classList.add("has-stream");
+    video.srcObject = stream;
+    if (typeof video.requestVideoFrameCallback === "function") {
+      frameCallback = video.requestVideoFrameCallback(firstFrame);
+    }
+    startVideo();
+  }
+
+  function progress(stage, description) {
+    if (signal.aborted || failed || frameShown || !play.hidden || !retry.hidden) return;
+    status.dataset.stage = stage;
+    status.textContent = description;
+  }
+
+  function receiveReporters(authorized) {
+    if (reports || signal.aborted) return;
+    reports = authorized;
+    if (frameShown) reports.reportFirstFrame();
+    if (userPlayNeeded) reports.reportNeedsPlay();
+    if (nativeFullscreenSeen) reports.reportFullscreen();
+  }
+
+  function showFailure(reason) {
+    failed = true;
+    frameShown = false;
+    clearTimeout(quietTimer);
+    clearTimeout(noFrameTimer);
+    video.srcObject = null;
+    viewer.classList.remove("has-stream", "quiet");
+    viewer.classList.add("waiting", "expanded");
+    // Removing the native fullscreen element also releases hosts whose
+    // exitFullscreen() promise can stay pending after the media disconnects.
+    if (document.fullscreenElement === viewer) {
+      const parent = viewer.parentNode;
+      viewer.remove();
+      parent.appendChild(viewer);
+    }
+    message.hidden = retry.hidden = false;
+    full.hidden = play.hidden = true;
+    status.textContent = reason;
+    retry.focus({ preventScroll: true });
+  }
+
+  async function sessionEnded(reason, code) {
+    if (signal.aborted) return;
+    if (code === "channel_closed") {
+      receiver(reason);
       return;
     }
-    viewer.requestFullscreen().catch(() => {
-      // The viewport remains available when native fullscreen is restricted.
-      fillPage();
-    });
+    showFailure(reason);
+    try {
+      const channels = await listRooms({ signal });
+      if (!signal.aborted && !channels.some(channel => channel.id === room.id)) receiver("投屏已结束。");
+    } catch {
+      // If the directory cannot be reached, keep the local recovery controls.
+    }
   }
+
+  async function connect(password) {
+    attemptedPassword = password;
+    hidePassword();
+    field.value = "";
+    form.hidden = true;
+    viewer.hidden = false;
+    viewer.focus({ preventScroll: true });
+    progress("joining", "正在加入通道…");
+    try {
+      session = await watchRoom(room.id, password, {
+        signal, onAuthorized: receiveReporters, onStream: attachStream, onProgress: progress, onEnd: sessionEnded,
+      });
+      if (signal.aborted || failed) return;
+      receiveReporters(session);
+      attachStream(session.stream);
+      if (!frameShown) waitForFrame();
+    } catch (cause) {
+      if (signal.aborted) return;
+      if (cause.code === "BAD_PASSWORD") {
+        joinForm(room, { error: cause });
+        return;
+      }
+      if (cause.code === "CHANNEL_GONE" && [404, 410].includes(cause.status)) {
+        receiver("投屏已结束。");
+        return;
+      }
+      showFailure(messageFor(cause, "建立媒体连接失败，请重新连接。"));
+    }
+  }
+
   viewer.addEventListener("pointermove", showControls);
   viewer.addEventListener("pointerdown", showControls);
   viewer.addEventListener("keydown", showControls);
-  function exitExpanded() {
-    viewer.classList.remove("expanded", "quiet");
-    full.querySelector("span").textContent = "进入全屏";
-  }
+  for (const event of ["loadeddata", "playing", "timeupdate", "resize"]) video.addEventListener(event, firstFrame);
   function onKeyDown(event) {
-    if (event.key === "Escape" && viewer.classList.contains("expanded")) exitExpanded();
+    if (event.key === "Escape" && !document.fullscreenElement && frameShown) {
+      viewer.classList.remove("expanded");
+      updateFullscreenControl();
+    }
   }
   function onFullscreenChange() {
-    full.querySelector("span").textContent = document.fullscreenElement === viewer ? "退出全屏" : "进入全屏";
-    showControls();
+    if (!nativeFullscreenSeen && document.fullscreenElement === viewer) {
+      nativeFullscreenSeen = true;
+      reports?.reportFullscreen();
+    }
+    updateFullscreenControl();
   }
   document.addEventListener("keydown", onKeyDown);
   document.addEventListener("fullscreenchange", onFullscreenChange);
@@ -352,77 +507,57 @@ function joinForm(room, joinError) {
     document.removeEventListener("keydown", onKeyDown);
     document.removeEventListener("fullscreenchange", onFullscreenChange);
     clearTimeout(quietTimer);
+    clearTimeout(noFrameTimer);
+    if (frameCallback !== undefined) video.cancelVideoFrameCallback(frameCallback);
     video.srcObject = null;
   }, { once: true });
-  document.getElementById("return-list").onclick = () => leave();
-  document.getElementById("leave").onclick = () => leave();
+  document.getElementById("return-list").onclick = () => receiver();
+  document.getElementById("leave").onclick = () => receiver();
   full.onclick = () => {
     if (document.fullscreenElement === viewer) document.exitFullscreen().catch(() => {});
-    else if (viewer.classList.contains("expanded")) exitExpanded();
-    else enterFullscreen();
-  };
-  play.onclick = async () => {
-    try {
-      await video.play();
-      play.hidden = status.hidden = true;
-      showControls();
-    } catch {
-      status.textContent = "浏览器暂时无法播放。请重新加入通道。";
-      status.hidden = false;
+    else if (nativeFullscreen) {
+      viewer.classList.add("expanded");
+      enterNativeFullscreen();
+    } else {
+      viewer.classList.toggle("expanded");
+      updateFullscreenControl();
     }
+  };
+  play.onclick = startVideo;
+  retry.onclick = async () => {
+    retry.disabled = true;
+    status.textContent = "正在重新连接…";
+    await session?.stop();
+    if (!signal.aborted) joinForm(room, { passwordToRetry: attemptedPassword });
   };
   field.oninput = () => {
     field.removeAttribute("aria-invalid");
     field.removeAttribute("aria-errormessage");
     notice(feedback);
   };
-  if (joinError) {
-    if (joinError.status === 403) {
-      field.setAttribute("aria-invalid", "true");
-      field.setAttribute("aria-errormessage", "feedback");
-    }
-    notice(feedback, messageFor(joinError, "无法加入通道，请重试。"), true);
+  if (error) {
+    field.setAttribute("aria-invalid", "true");
+    field.setAttribute("aria-errormessage", "feedback");
+    notice(feedback, messageFor(error, "密码不正确，请重试。"), true);
+    feedback.focus();
+  } else if (passwordToRetry !== undefined) {
+    connect(passwordToRetry);
+  } else {
+    field.focus({ preventScroll: true });
   }
-  field.focus({ preventScroll: true });
-  form.onsubmit = async event => {
+  form.onsubmit = event => {
     event.preventDefault();
     if (form.hidden) return;
     const password = field.value;
-    const error = password ? passwordError(password) : "请输入观看密码。";
-    if (error) {
+    const invalid = password ? passwordError(password) : "请输入观看密码。";
+    if (invalid) {
       field.setAttribute("aria-invalid", "true");
       field.setAttribute("aria-errormessage", "feedback");
-      notice(feedback, error, true);
-      field.focus();
+      notice(feedback, invalid, true);
+      feedback.focus();
       return;
     }
-    hidePassword();
-    field.value = "";
-    form.hidden = true;
-    viewer.hidden = false;
-    viewer.focus({ preventScroll: true });
-    notice(feedback);
-    enterFullscreen();
-    try {
-      const session = await watchRoom(room.id, password, { signal, onEnd: leave });
-      if (signal.aborted) return;
-      connected = true;
-      video.srcObject = session.stream;
-      status.hidden = true;
-      try {
-        await video.play();
-      } catch {
-        if (signal.aborted) return;
-        play.hidden = status.hidden = false;
-        status.textContent = "点击播放，开始观看投屏。";
-      }
-      showControls();
-    } catch (error) {
-      if (signal.aborted) return;
-      // Replacing the fullscreen element releases it even when the host never
-      // resolves exitFullscreen(). The password form can be used immediately.
-      joinForm(room, error);
-    }
+    connect(password);
   };
 }
 
