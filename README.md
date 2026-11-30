@@ -1,4 +1,4 @@
-# 投屏台
+# 映渡
 
 用 Windows Chrome 共享屏幕、窗口或标签页，在另一台电脑的 Chrome 或 Edge 中凭口令全屏观看。发送端上传一路 WebRTC 媒体，Cloudflare Realtime SFU 为每个接收端转发。双方可以使用不同网络。
 
