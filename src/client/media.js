@@ -113,7 +113,7 @@ export async function watchRoom(id, password, options = {}) {
   const stream = new MediaStream();
   const session = new MediaSession(stream, options);
   try {
-    options.onProgress?.("authorizing", "正在验证观看密码…");
+    options.onProgress?.("authorizing", "正在验证观看口令…");
     const subscription = await session.allocate(`${apiRoot}/${encodeURIComponent(id)}/join`, { password }, id);
     session.playbackStep = "configure";
     // The UI can already be fullscreen. Give it the diagnostic methods as soon

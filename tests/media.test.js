@@ -132,7 +132,7 @@ test("a failed leave after Chrome stops sharing reports an unconfirmed close wit
 });
 
 for (const [label, options, expected] of [
-  ["custom name and exact password", { name: " 星图演示 ", password: " 会议42! " }, { name: "星图演示", password: " 会议42! " }],
+  ["custom name and a 16-digit access code", { name: " 星图演示 ", password: "0000123456789012" }, { name: "星图演示", password: "0000123456789012" }],
   ["custom name alone", { name: "演示 B", password: "" }, { name: "演示 B" }],
   ["custom password alone", { name: "  ", password: "00123456" }, { password: "00123456" }],
 ]) {
@@ -243,7 +243,7 @@ test("authorized TURN gathering includes a late relay and attaches video before 
   const { calls, configurations, gatherStarted } = setupReceiver(t, { iceServers, relayDelay: 4_500 });
   const stages = [];
   let earlyStream;
-  const pending = watchRoom("room", "password", {
+  const pending = watchRoom("room", "012345", {
     onProgress: stage => stages.push(stage),
     onStream: stream => { earlyStream = stream; },
   });
@@ -280,7 +280,7 @@ test("authorized TURN gathering includes a late relay and attaches video before 
 
 test("an incompatible offer returns a localized failure and releases the accepted seat", async (t) => {
   const { calls } = setupReceiver(t, { badOffer: true });
-  await assert.rejects(watchRoom("room", "password"), /视频格式或连接描述/);
+  await assert.rejects(watchRoom("room", "012345"), /视频格式或连接描述/);
   await new Promise(setImmediate);
   assert.deepEqual(calls.map(call => call.operation), ["join", "ice", "playback", "leave"]);
   const failure = calls.find(call => call.operation === "playback").body;
@@ -291,7 +291,7 @@ test("an incompatible offer returns a localized failure and releases the accepte
 test("an unreachable relay can fall back to a gathered direct route", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { calls, gatherStarted } = setupReceiver(t, { iceServers: [trialRelay], relayDelay: 60_000 });
-  const watching = watchRoom("room", "password");
+  const watching = watchRoom("room", "012345");
   await gatherStarted.promise;
   await new Promise(setImmediate);
   t.mock.timers.tick(10_000);
@@ -307,7 +307,7 @@ test("an unreachable relay can fall back to a gathered direct route", async (t) 
 test("received RTP counters do not override a failed DTLS transport", async (t) => {
   const { calls } = setupReceiver(t, { iceServers: [], dtlsState: "failed" });
   let reporters;
-  await assert.rejects(watchRoom("room", "password", {
+  await assert.rejects(watchRoom("room", "012345", {
     onAuthorized: authorized => { reporters = authorized; },
     onStream: () => reporters.reportFirstFrame(),
   }), /媒体安全连接未能建立/);
@@ -320,7 +320,7 @@ test("received RTP counters do not override a failed DTLS transport", async (t) 
 test("an authorized viewer can report real fullscreen and prove playback before transport state catches up", async (t) => {
   const { calls } = setupReceiver(t, { iceServers: [], noStats: true });
   let reporters;
-  const session = await watchRoom("room", "password", {
+  const session = await watchRoom("room", "012345", {
     onAuthorized: authorized => {
       reporters = authorized;
       assert.deepEqual(Object.keys(reporters).sort(), ["reportFirstFrame", "reportFullscreen", "reportNeedsPlay", "reportNoFrame"]);
@@ -346,7 +346,7 @@ for (const [status, code, reason] of [[404, "CHANNEL_GONE", "channel_closed"], [
     t.mock.timers.enable({ apis: ["setTimeout"] });
     setupReceiver(t, { iceServers: [], heartbeatError: { status, code } });
     const onEnd = t.mock.fn();
-    const session = await watchRoom("room", "password", { onEnd });
+    const session = await watchRoom("room", "012345", { onEnd });
     t.mock.timers.tick(8_000);
     await new Promise(setImmediate);
     assert.equal(onEnd.mock.callCount(), 1);
