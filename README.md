@@ -28,11 +28,11 @@ npm run build
 
 测试在本地 Workers 运行时中执行，SFU 请求使用可控的测试服务。生产构建会同时检查 Worker、Durable Object 绑定与静态资源的部署产物。
 
-### 选择浏览器版本
+### 浏览器版本与分支
 
-Chrome 和 Edge 116 及以上版本使用 `main`。需要支持 Android 8 上的 WebView 75 时，检出 [`compat/webview-75`](https://github.com/ThaneJoss/cast/tree/compat/webview-75)，在该分支运行同一组测试、构建和手动发布命令。两个分支共用投屏流程、鉴权、媒体协商和 Worker。`package.json` 中的 `#browser/*` 同时为构建和测试选择浏览器适配目录，每次发布只打包一种实现。
+`main` 面向 Chrome 和 Edge 116 及以上版本，`compat/webview-75` 同时支持 Android 8 上的 WebView 75。两个分支共享通道鉴权、媒体协商、播放流程和 Worker，`package.json` 中的 `#browser/*` 为测试和构建选择对应的浏览器适配目录。
 
-通道鉴权、WebRTC 信令、TURN 凭据和播放流程在两个版本间共享。共用功能先合入 `main`，再从兼容分支合并 `origin/main` 同步更新。旧内核的运行时适配、构建目标和专项验收在兼容分支维护。
+共用功能通过中文 PR 合入 `main`，再由兼容分支合并 `origin/main` 同步更新。旧内核的运行时适配、构建目标和专项验收在兼容分支维护。GitHub Actions 运行测试及构建检查。[共享 CI 工作流](https://github.com/ThaneJoss/github-ci)
 
 ## 架构与发布
 
@@ -40,7 +40,21 @@ Chrome 和 Edge 116 及以上版本使用 `main`。需要支持 Android 8 上的
 - `src/server/` 校验口令和会话权限、代办 SFU 信令。每个通道有独立的 Room Durable Object，Directory 维护已上线通道的目录。网站不录制或保存媒体。
 - `SFU_APP_ID` 和 `SFU_APP_SECRET` 用于 SFU。`TURN_KEY_ID` 和 `TURN_KEY_SECRET` 来自该投屏服务专用的 Cloudflare Realtime TURN key，均配置为 Worker secrets。验证口令并分配接收席位后，服务端才向该接收端发放临时中继凭据。缺少 TURN 配置的本地环境可以使用直连。
 - 服务端接受已加入接收端上报的连接、首帧、需要手动播放、进入原生全屏和故障状态，在 Worker 日志中以 `viewer_playback` 记录。字段仅包含限定的阶段、连接状态、候选类型、协议以及是否收到或解码视频等布尔值。
-- 功能分支通过中文 PR 合入 `main`。GitHub Actions 调用 [ThaneJoss/github-ci](https://github.com/ThaneJoss/github-ci) 运行测试和生产构建。生产发布由维护者控制。在已授权的 Cloudflare 环境中运行 `npm ci && npm test && npm run build`，再执行 `npm run deploy` 上传刚验证的构建产物。如果在 Workers 控制台连接 GitHub，选择 `main`，使用相同的构建、部署命令。
+
+### 发布正式站
+
+`cast.thanejoss.com` 的唯一发布来源是 [`compat/webview-75` 分支](https://github.com/ThaneJoss/cast/tree/compat/webview-75)。维护者在已授权的 Cloudflare 环境中按以下步骤手动发布。
+
+```sh
+git switch compat/webview-75
+git pull --ff-only origin compat/webview-75
+npm ci
+npm test && npm run deploy
+```
+
+`npm run deploy` 会先从当前检出的源码重新构建并执行部署预检，然后上传本次生成的产物。
+
+如果在 Cloudflare Workers 控制台手动连接 GitHub，请将生产分支设为 `compat/webview-75`，构建命令设为 `npm ci && npm test`，部署命令设为 `npm run deploy`。
 
 Realtime 按接收端出站流量计量。以平均 4 Mbps 计算，每台接收设备观看一小时约产生 1.8 GB 流量。[Realtime 定价](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)
 

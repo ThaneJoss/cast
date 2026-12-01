@@ -12,8 +12,7 @@
   "scripts": {
     "dev": "cf dev",
     "test": "node --test tests/*.test.js",
-    "build": "cf build --mode production && cf deploy --prebuilt --mode production --dry-run",
-    "deploy": "cf deploy --prebuilt --mode production"
+    "build": "cf build --mode production && cf deploy --prebuilt --mode production --dry-run"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.7",
