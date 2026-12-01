@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { globSync, readFileSync } from "node:fs";
-import { join, sep } from "node:path";
+import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Miniflare, Response } from "miniflare";
-import config from "../cloudflare.config.ts";
+import { unstable_readConfig } from "wrangler";
+
+const config = unstable_readConfig({ config: fileURLToPath(new URL("../wrangler.jsonc", import.meta.url)) });
 
 export const publisher = {
   sessionDescription: {
@@ -99,15 +101,18 @@ export function createApp(t, { turn } = {}) {
     });
   }
 
-  const { name, entrypoint, compatibilityDate, env, exports } = config.worker;
   const modulesRoot = fileURLToPath(new URL("../", import.meta.url));
+  const mainModule = relative(modulesRoot, config.main).split(sep).join("/");
   const modules = {};
   for (const file of globSync(["src/*.js", "src/server/*.js"], { cwd: modulesRoot })) {
     modules[file.split(sep).join("/")] = { type: "esm", contents: readFileSync(join(modulesRoot, file), "utf8") };
   }
-  const testEnv = { ...env };
-  delete testEnv.TURN_KEY_ID;
-  delete testEnv.TURN_KEY_SECRET;
+  const testEnv = { [config.assets.binding]: { type: "assets" } };
+  for (const binding of config.durable_objects.bindings) {
+    testEnv[binding.name] = {
+      type: "durable-object", worker: binding.script_name ?? config.name, exportName: binding.class_name,
+    };
+  }
   if (turn) {
     testEnv.TURN_KEY_ID = { type: "text", value: "fixture-turn" };
     testEnv.TURN_KEY_SECRET = { type: "text", value: "fixture-turn-secret" };
@@ -117,9 +122,16 @@ export function createApp(t, { turn } = {}) {
     telemetry: { enabled: false },
     workers: [{
       config: {
-        name, compatibilityDate, exports,
-        manifest: { mainModule: entrypoint.replace(/^\.\//, ""), modulesRoot, modules },
-        assets: { directory: fileURLToPath(new URL("../public", import.meta.url)), ...config.worker.assets, hasUserWorker: true },
+        name: config.name,
+        compatibilityDate: config.compatibility_date,
+        compatibilityFlags: config.compatibility_flags,
+        exports: config.exports,
+        manifest: { mainModule, modulesRoot, modules },
+        assets: {
+          directory: fileURLToPath(new URL("../public", import.meta.url)),
+          runWorkerFirst: config.assets.run_worker_first,
+          hasUserWorker: true,
+        },
         env: {
           ...testEnv,
           SFU_APP_ID: { type: "text", value: "test-app" },
