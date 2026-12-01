@@ -13,7 +13,7 @@ import shutil
 from playwright.sync_api import expect, sync_playwright
 
 
-ASSETS = Path(__file__).resolve().parents[1] / ".cloudflare/output/v1/workers/default/assets"
+ASSETS = Path(__file__).resolve().parents[1] / "dist/client"
 ORIGIN = "http://127.0.0.1"
 ROOM = {"id": "legacy", "name": "旧通道", "viewers": 0, "maxViewers": 5}
 LEGACY_CODE = "  映渡-Café-123456789🙂  "
