@@ -54,6 +54,6 @@ python tests/browser-smoke.py https://cast.thanejoss.com
 
 原生 PR 评论和提交检查由 Workers Builds 的 GitHub 集成提供。接入时授权 Cloudflare Workers & Pages GitHub App 访问 `ThaneJoss/cast`，将仓库连接至已有的 `cast` Worker，根目录选仓库根，生产分支选 `main`。配置好下述命令后启用非生产分支构建。Cloudflare 在构建触发后回报状态。Cloudflare 检查可作为普通状态显示，GitHub 合并规则无需调整。[GitHub 集成](https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/github-integration/) · [构建设置](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/)
 
-仅需构建结果时，Build command 可用 `npm test && npx vite build`，生产 Deploy command 和允许自定义命令的非生产分支命令均可用 `npx wrangler deploy --config dist/cast/wrangler.json --dry-run`。四项 SFU、TURN 密钥保留在 Worker 上。PR 构建环境缺少这些值时，Vite 会提示缺少密钥，打包和 dry-run 仍可完成。
+仅需构建结果时，Cloudflare Workers Builds 的 Build command 使用 `npm test`；生产 Deploy command 和非生产 Preview command 都使用 `npm run build`。这个脚本生成产物并执行 dry-run，不上传 Worker、不发布生产，也不创建可访问的预览。维护者手动发布仍使用单独的 `npm run deploy`。四项 SFU、TURN 密钥保留在 Worker 上。PR 构建环境缺少这些值时，Vite 会提示缺少密钥，打包和 dry-run 仍可完成。
 
 Wrangler 4.169.1 的 `wrangler preview` 没有 dry-run。若控制台要求通过真实 Preview 命令才能启用该触发器，应在确认支持只构建的命令后再启用。上述 dry-run 仅验证打包，PR 不会获得可访问的 Preview URL。[分支构建](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/)
