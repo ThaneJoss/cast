@@ -3,7 +3,7 @@ import {
   LEASE_MS, MAX_VIEWERS, digest, directoryStub, failure, json, publicError, rateLimited,
 } from "./http.js";
 import { answer, closeTracks, createSession, publish, subscribe, validatePublication } from "./sfu.js";
-import { revokeViewerGrant, viewerIceServers } from "./turn.js";
+import { directIceServers, revokeViewerGrant } from "./turn.js";
 import { playbackReport } from "./playback.js";
 
 const gone = () => failure(404, "CHANNEL_GONE", "这个通道已结束，请返回列表。");
@@ -166,15 +166,14 @@ export class Room {
     try {
       const allocation = await subscribe(this.env, viewer.sessionId, room.publisher.sessionId, room.publisher.tracks);
       viewer.tracks = allocation.tracks;
-      const { iceServers, grant } = await viewerIceServers(this.env, room.id);
-      viewer.turnGrant = grant;
       if (room.publisher.expires <= Date.now()) {
         endRoom(room);
         throw gone();
       }
       room.directorySync = Date.now();
       await this.flush(room);
-      return json({ token, sessionDescription: allocation.sessionDescription, iceServers });
+      // A publisher-selected room password grants viewing access only.
+      return json({ token, sessionDescription: allocation.sessionDescription, iceServers: directIceServers });
     } catch (error) {
       if (room.viewers.includes(viewer)) removeViewer(room, viewer);
       await this.flush(room);

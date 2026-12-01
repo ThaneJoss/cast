@@ -265,8 +265,8 @@ function joinForm(room, { error, codeToRetry } = {}) {
     <form class="panel join-panel" method="post" novalidate><h2 id="join-name" dir="auto"></h2>
       <div class="notice" id="feedback" role="alert" tabindex="-1" hidden></div>
       <label class="field-label" for="join-code">观看口令</label>
-      <input id="join-code" class="text-input" type="text" inputmode="numeric" pattern="${ACCESS_CODE_PATTERN}"
-        required autocomplete="off" spellcheck="false" placeholder="输入 1 至 16 位数字">
+      <input id="join-code" class="text-input" type="text" required autocomplete="off"
+        autocapitalize="none" spellcheck="false" placeholder="输入观看口令">
       <div class="actions"><button class="action primary" type="submit">${icon("full")}全屏观看</button>
       <button type="button" class="action secondary" id="return-list">返回通道列表</button></div></form>
     <div class="viewer waiting expanded" id="viewer" role="region" aria-label="投屏播放器" tabindex="-1" hidden>
@@ -303,7 +303,7 @@ function joinForm(room, { error, codeToRetry } = {}) {
   function showControls() {
     viewer.classList.remove("quiet");
     clearTimeout(quietTimer);
-    if (frameShown && document.fullscreenElement === viewer) {
+    if (frameShown && (document.fullscreenElement === viewer || viewer.classList.contains("expanded"))) {
       quietTimer = setTimeout(() => viewer.classList.add("quiet"), 2800);
     }
   }
@@ -465,10 +465,15 @@ function joinForm(room, { error, codeToRetry } = {}) {
   }
 
   viewer.addEventListener("pointermove", showControls);
-  viewer.addEventListener("pointerdown", showControls);
+  viewer.addEventListener("pointerdown", () => {
+    viewer.classList.add("pointer-controls");
+    showControls();
+  });
   viewer.addEventListener("keydown", showControls);
   for (const event of ["loadeddata", "playing", "timeupdate", "resize"]) video.addEventListener(event, firstFrame);
   function onKeyDown(event) {
+    // Tab can enter the toolbar from outside the viewer.
+    viewer.classList.remove("pointer-controls");
     if (event.key === "Escape" && !document.fullscreenElement && frameShown) {
       viewer.classList.remove("expanded");
       updateFullscreenControl();
@@ -529,10 +534,10 @@ function joinForm(room, { error, codeToRetry } = {}) {
     event.preventDefault();
     if (form.hidden) return;
     const code = field.value;
-    if (!isAccessCode(code)) {
+    if (!code) {
       field.setAttribute("aria-invalid", "true");
       field.setAttribute("aria-errormessage", "feedback");
-      notice(feedback, code ? accessCodeHint : "请输入观看口令。", true);
+      notice(feedback, "请输入观看口令。", true);
       feedback.focus();
       return;
     }

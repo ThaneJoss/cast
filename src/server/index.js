@@ -1,4 +1,5 @@
 import { directoryStub, digest, failure, json, publicError, readJson } from "./http.js";
+import { directIceServers } from "./turn.js";
 
 export { Directory } from "./directory.js";
 export { Room } from "./room.js";
@@ -17,7 +18,7 @@ export default {
         return await directoryStub(env).fetch("https://directory/list");
       }
       if (request.method === "GET" && path === "/api/ice") {
-        return json({ iceServers: [{ urls: ["stun:stun.cloudflare.com:3478"] }] });
+        return json({ iceServers: directIceServers });
       }
       const route = CHANNEL_ROUTE.exec(path);
       if (!route && path !== "/api/channels") {

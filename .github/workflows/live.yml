@@ -24,7 +24,7 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install playwright==1.62.0
       - name: 验证两路全屏播放与通道关闭
-        run: python tests/browser-smoke.py https://cast.thanejoss.com ${{ runner.os == 'Linux' && '--verify-relay' || '' }}
+        run: python tests/browser-smoke.py https://cast.thanejoss.com
   legacy-receiver:
     name: Android WebView 同代 Chromium 75 启动和接收列表
     if: github.ref == 'refs/heads/main'
