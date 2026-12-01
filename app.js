@@ -272,9 +272,11 @@ function joinForm(room, { error, codeToRetry } = {}) {
     <div class="viewer waiting expanded" id="viewer" role="region" aria-label="投屏播放器" tabindex="-1" hidden>
       <video class="viewer-screen" aria-label="实时投屏" playsinline></video>
       <div class="viewer-message" role="status"><strong id="waiting-room" dir="auto"></strong><p id="connection-status"></p></div>
-      <div class="tools"><div class="actions"><button class="action" id="play" hidden>${icon("play")}播放</button>
+      <div class="tools"><p class="fullscreen-help" id="fullscreen-help" role="status" hidden></p>
+      <div class="actions"><button class="action" id="play" hidden>${icon("play")}播放</button>
       <button class="action" id="retry-media" hidden>${icon("refresh")}重新连接</button>
-      <button class="action" id="full" hidden>${icon("full")}<span>进入全屏</span></button></div>
+      <button class="action" id="full" hidden>${icon("full")}<span>进入全屏</span></button>
+      <a class="action" id="chrome-receiver" hidden>用 Chrome 观看</a></div>
       <button class="action" id="leave">离开通道</button></div></div>`);
   document.getElementById("join-name").textContent = room.name;
   document.getElementById("waiting-room").textContent = room.name;
@@ -286,6 +288,14 @@ function joinForm(room, { error, codeToRetry } = {}) {
   const message = viewer.querySelector(".viewer-message");
   const status = document.getElementById("connection-status");
   const full = document.getElementById("full");
+  const fullscreenHelp = document.getElementById("fullscreen-help");
+  const chromeReceiver = document.getElementById("chrome-receiver");
+  const android = /Android/i.test(navigator.userAgent);
+  const embeddedAndroid = android && /; wv\)/i.test(navigator.userAgent);
+  if (android) {
+    // Open only the public receiver route. The viewer enters the code in Chrome.
+    chromeReceiver.href = `intent://${location.host}${location.pathname}#receive#Intent;scheme=${location.protocol.slice(0, -1)};package=com.android.chrome;end`;
+  }
   const retry = document.getElementById("retry-media");
   const play = document.getElementById("play");
   const nativeFullscreen = typeof viewer.requestFullscreen === "function" && document.fullscreenEnabled !== false;
@@ -297,13 +307,14 @@ function joinForm(room, { error, codeToRetry } = {}) {
   let failed = false;
   let noFrameTimer;
   let quietTimer;
+  let fullscreenTimer;
   let frameCallback;
   let attemptedCode;
 
   function showControls() {
     viewer.classList.remove("quiet");
     clearTimeout(quietTimer);
-    if (frameShown && (document.fullscreenElement === viewer || viewer.classList.contains("expanded"))) {
+    if (frameShown && document.fullscreenElement === viewer) {
       quietTimer = setTimeout(() => viewer.classList.add("quiet"), 2800);
     }
   }
@@ -315,15 +326,36 @@ function joinForm(room, { error, codeToRetry } = {}) {
     showControls();
   }
 
+  function clearFullscreenRequest() {
+    clearTimeout(fullscreenTimer);
+    fullscreenTimer = undefined;
+  }
+
+  function explainFullscreen() {
+    if (signal.aborted || !frameShown || document.fullscreenElement === viewer) return;
+    fullscreenHelp.textContent = android
+      ? "当前窗口未进入系统全屏。可用 Chrome 打开本站，再加入通道。"
+      : "当前窗口未进入系统全屏。请在独立浏览器窗口中打开本站观看。";
+    fullscreenHelp.hidden = false;
+    chromeReceiver.hidden = !android;
+    showControls();
+  }
+
   function enterNativeFullscreen() {
-    // A host can reject fullscreen or keep the request pending. Page playback
-    // and its controls remain usable throughout the transition.
+    clearFullscreenRequest();
+    // Some WebView hosts leave the request pending. Keep the picture and let
+    // the next tap retry; only fullscreenchange confirms a real transition.
+    const timer = setTimeout(requestFailed, 2000);
+    fullscreenTimer = timer;
+    function requestFailed() {
+      if (fullscreenTimer !== timer) return;
+      clearFullscreenRequest();
+      explainFullscreen();
+    }
     try {
-      Promise.resolve(viewer.requestFullscreen()).catch(() => {
-        if (!signal.aborted) updateFullscreenControl();
-      });
+      Promise.resolve(viewer.requestFullscreen({ navigationUI: "hide" })).catch(requestFailed);
     } catch {
-      updateFullscreenControl();
+      requestFailed();
     }
   }
 
@@ -336,8 +368,9 @@ function joinForm(room, { error, codeToRetry } = {}) {
     full.hidden = false;
     updateFullscreenControl();
     reports?.reportFirstFrame();
-    const pointerCanHover = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
-    if (nativeFullscreen && pointerCanHover && navigator.userActivation?.isActive) enterNativeFullscreen();
+    chromeReceiver.hidden = !embeddedAndroid;
+    if (!nativeFullscreen) explainFullscreen();
+    else if (navigator.userActivation?.isActive) enterNativeFullscreen();
   }
 
   function waitForFrame() {
@@ -402,18 +435,14 @@ function joinForm(room, { error, codeToRetry } = {}) {
   function showFailure(reason) {
     failed = true;
     frameShown = false;
+    clearFullscreenRequest();
+    fullscreenHelp.hidden = chromeReceiver.hidden = true;
     clearTimeout(quietTimer);
     clearTimeout(noFrameTimer);
     video.srcObject = null;
     viewer.classList.remove("has-stream", "quiet");
     viewer.classList.add("waiting", "expanded");
-    // Removing the native fullscreen element also releases hosts whose
-    // exitFullscreen() promise can stay pending after the media disconnects.
-    if (document.fullscreenElement === viewer) {
-      const parent = viewer.parentNode;
-      viewer.remove();
-      parent.appendChild(viewer);
-    }
+    releaseNativeFullscreen();
     message.hidden = retry.hidden = false;
     full.hidden = play.hidden = true;
     status.textContent = reason;
@@ -479,10 +508,27 @@ function joinForm(room, { error, codeToRetry } = {}) {
       updateFullscreenControl();
     }
   }
+  function releaseNativeFullscreen() {
+    // Detaching also releases hosts whose exitFullscreen() promise stays pending.
+    if (document.fullscreenElement !== viewer) return;
+    const parent = viewer.parentNode;
+    viewer.remove();
+    parent.appendChild(viewer);
+  }
   function onFullscreenChange() {
-    if (!nativeFullscreenSeen && document.fullscreenElement === viewer) {
-      nativeFullscreenSeen = true;
-      reports?.reportFullscreen();
+    clearFullscreenRequest();
+    if (document.fullscreenElement === viewer) {
+      // A slow host may grant an earlier request after the media already failed.
+      if (!frameShown) {
+        releaseNativeFullscreen();
+        return;
+      }
+      fullscreenHelp.hidden = true;
+      chromeReceiver.hidden = !embeddedAndroid;
+      if (!nativeFullscreenSeen) {
+        nativeFullscreenSeen = true;
+        reports?.reportFullscreen();
+      }
     }
     updateFullscreenControl();
   }
@@ -491,6 +537,7 @@ function joinForm(room, { error, codeToRetry } = {}) {
   signal.addEventListener("abort", () => {
     document.removeEventListener("keydown", onKeyDown);
     document.removeEventListener("fullscreenchange", onFullscreenChange);
+    clearFullscreenRequest();
     clearTimeout(quietTimer);
     clearTimeout(noFrameTimer);
     if (frameCallback !== undefined) video.cancelVideoFrameCallback(frameCallback);
