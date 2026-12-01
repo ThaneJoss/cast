@@ -1,4 +1,5 @@
 SFU_APP_ID=
 SFU_APP_SECRET=
+# 仅在迁移旧通道时用于撤销已发放的中继凭据。
 TURN_KEY_ID=
 TURN_KEY_SECRET=

@@ -73,15 +73,16 @@ async def fill_access_code(field, code):
         raise RuntimeError("Could not fill the viewing code field") from None
 
 
-async def check_code_input(field, *, required):
+async def check_code_input(field, *, joining):
     assert await field.is_visible()
-    assert await field.evaluate("""el => el.type === 'text' && el.inputMode === 'numeric' &&
-        el.autocomplete === 'off' && getComputedStyle(el).webkitTextSecurity === 'none'""")
-    assert await field.evaluate("el => el.required") == required
+    assert await field.evaluate("""el => el.type === 'text' && el.autocomplete === 'off' &&
+        getComputedStyle(el).webkitTextSecurity === 'none'""")
+    assert await field.evaluate("el => el.inputMode") == ("" if joining else "numeric")
+    assert await field.evaluate("el => el.required") == joining
     for sample in ("0", "0012345678901234", "12A4", "１２３", "1" * 17, ""):
         await fill_access_code(field, sample)
         assert await field.input_value() == sample
-        valid = bool(re.fullmatch(r"[0-9]{1,16}", sample)) or (not sample and not required)
+        valid = bool(sample) if joining else (not sample or bool(re.fullmatch(r"[0-9]{1,16}", sample)))
         assert await field.evaluate("el => el.checkValidity()") == valid
 
 
@@ -211,7 +212,7 @@ async def run(url, mode, startup_only=False, verify_relay=False):
             name_field = sender.locator("#room-name")
             code_field = sender.locator("#room-code")
             assert await name_field.input_value() == "" and await code_field.input_value() == ""
-            await check_code_input(code_field, required=False)
+            await check_code_input(code_field, joining=False)
             if mode == "custom":
                 custom_name = "浏览器验收 · " + secrets.token_hex(5)
                 custom_code = f"0{secrets.randbelow(10**15):015d}"
@@ -244,7 +245,7 @@ async def run(url, mode, startup_only=False, verify_relay=False):
                 await viewer.locator('a[href="#receive"]').click()
                 await viewer.get_by_role("button", name=room, exact=False).click()
                 if index == 0:
-                    await check_code_input(viewer.locator("#join-code"), required=True)
+                    await check_code_input(viewer.locator("#join-code"), joining=True)
                     await check_fullscreen_code_retry(viewer, access_code)
                 if index == 1:
                     # Force a valid connection to outlive Chrome's transient
@@ -264,6 +265,7 @@ async def run(url, mode, startup_only=False, verify_relay=False):
                 if index == 1:
                     assert not await viewer.evaluate("Boolean(document.fullscreenElement)"), "Expired activation should leave the page filled"
                 if not await viewer.evaluate("Boolean(document.fullscreenElement)"):
+                    await viewer.locator(".viewer-screen").hover()
                     await viewer.get_by_role("button", name="进入全屏").click()
                 await viewer.wait_for_function("document.fullscreenElement?.id === 'viewer'", timeout=5000)
                 fullscreen_frames = await viewer.evaluate("window.castTestFullscreenFrames")
