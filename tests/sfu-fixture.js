@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { globSync, readFileSync } from "node:fs";
+import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Miniflare, Response } from "miniflare";
 import config from "../cloudflare.config.ts";
@@ -100,11 +100,10 @@ export function createApp(t, { turn } = {}) {
   }
 
   const { name, entrypoint, compatibilityDate, env, exports } = config.worker;
-  const mainFile = fileURLToPath(new URL("../" + entrypoint, import.meta.url));
-  const modulesRoot = dirname(mainFile);
+  const modulesRoot = fileURLToPath(new URL("../", import.meta.url));
   const modules = {};
-  for (const file of readdirSync(modulesRoot).filter((file) => file.endsWith(".js"))) {
-    modules[file] = { type: "esm", contents: readFileSync(modulesRoot + "/" + file, "utf8") };
+  for (const file of globSync(["src/*.js", "src/server/*.js"], { cwd: modulesRoot })) {
+    modules[file.split(sep).join("/")] = { type: "esm", contents: readFileSync(join(modulesRoot, file), "utf8") };
   }
   const testEnv = { ...env };
   delete testEnv.TURN_KEY_ID;
@@ -119,7 +118,7 @@ export function createApp(t, { turn } = {}) {
     workers: [{
       config: {
         name, compatibilityDate, exports,
-        manifest: { mainModule: basename(mainFile), modulesRoot, modules },
+        manifest: { mainModule: entrypoint.replace(/^\.\//, ""), modulesRoot, modules },
         assets: { directory: fileURLToPath(new URL("../public", import.meta.url)), ...config.worker.assets, hasUserWorker: true },
         env: {
           ...testEnv,

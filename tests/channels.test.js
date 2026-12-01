@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { test } from "node:test";
+import { Room } from "../src/server/room.js";
 import { createApp, publisher, receiverAnswer } from "./sfu-fixture.js";
 
 test("a room is discoverable only after publication, and the directory carries no viewing credential", async (t) => {
@@ -149,9 +151,9 @@ test("channel name and password can independently be supplied or generated", asy
   }
 });
 
-test("custom fields use Unicode code-point lengths at both bounds", async (t) => {
+test("custom names count Unicode code points and numeric codes allow 1 to 16 digits", async (t) => {
   const app = createApp(t);
-  for (const [name, password] of [["🖥", "🔑".repeat(6)], ["🖥".repeat(32), "🔑".repeat(64)]]) {
+  for (const [name, password] of [["🖥", "0"], ["🖥".repeat(32), "0123456789012345"]]) {
     const room = await startConfiguredRoom(app, { name, password });
     assert.equal(room.name, name);
     assert.equal(room.password, password);
@@ -167,8 +169,7 @@ for (const { field, code, invalid } of [
   },
   {
     field: "password", code: "INVALID_PASSWORD",
-    invalid: [null, 123456, [], "🔑".repeat(5), "🔑".repeat(65), " 　    ", "abcdef\n",
-      "abc\u0000def", "abc\u2028def", "abc\u2029def", "abcde\udc00", "abcde\ud800"],
+    invalid: [null, 123456, ["123"], "9".repeat(17), "123abc", "１２３４５６", "١٢٣", " 123", "123 ", "12 3", "123\n", "　"],
   },
 ]) {
   test(`invalid custom ${field} is rejected before allocating an SFU session`, async (t) => {
@@ -183,13 +184,13 @@ for (const { field, code, invalid } of [
   });
 }
 
-test("custom passwords preserve case, Unicode composition and surrounding spaces", async (t) => {
+test("a room with a leading-zero code accepts only its exact string", async (t) => {
   const app = createApp(t);
-  const password = " Café🔑 ";
+  const password = "001234";
   const room = await startConfiguredRoom(app, { password });
   assert.equal(room.password, password);
   const callsBefore = app.calls.length;
-  for (const altered of [password.trim(), password.toLowerCase(), password.normalize("NFD")]) {
+  for (const altered of ["1234", 1234, "0001234", "００１２３４"]) {
     const response = await joinWithPassword(app, room, altered);
     assert.equal(response.status, 403);
     assert.equal(response.body.code, "BAD_PASSWORD");
@@ -198,10 +199,26 @@ test("custom passwords preserve case, Unicode composition and surrounding spaces
   assert.equal((await joinWithPassword(app, room, password)).status, 200);
 });
 
+test("a room created before digit-only codes still authenticates its original passphrase", async () => {
+  const id = "preexisting-room";
+  const secret = "fixture-secret";
+  const password = " Café🔑\uFFFD ";
+  const storage = { put() {}, setAlarm() {} };
+  const room = new Room({ storage }, { SFU_APP_SECRET: secret });
+  const record = {
+    id, passwordMac: createHmac("sha256", secret).update(`${id}|${password}`).digest(),
+    attempts: {}, publisher: { expires: Date.now() + 60_000 }, directorySync: null, viewers: [], cleanup: [],
+  };
+  for (const altered of [password.trim(), password.normalize("NFD"), password.replace("\uFFFD", "\uD800")]) {
+    await assert.rejects(room.checkPassword(record, altered, "viewer"), { status: 403, code: "BAD_PASSWORD" });
+  }
+  await room.checkPassword(record, password, "viewer");
+});
+
 test("two channels with the same name retain separate credentials and lifetimes", async (t) => {
   const app = createApp(t);
-  const first = await startConfiguredRoom(app, { name: "会议室", password: "first🔑" });
-  const second = await startConfiguredRoom(app, { name: "会议室", password: "second🔑" });
+  const first = await startConfiguredRoom(app, { name: "会议室", password: "01" });
+  const second = await startConfiguredRoom(app, { name: "会议室", password: "1" });
   assert.notEqual(first.id, second.id);
   assert.notEqual(first.token, second.token);
   const listings = (await app.request("channels")).body.channels;
@@ -223,9 +240,9 @@ test("two channels with the same name retain separate credentials and lifetimes"
 
 test("malformed custom password attempts consume the same join limit", async (t) => {
   const app = createApp(t);
-  const room = await startConfiguredRoom(app, { password: "测试密码🔐🔐" });
+  const room = await startConfiguredRoom(app, { password: "123456" });
   const callsBefore = app.calls.length;
-  for (const malformed of [null, 123456, "x", "🔑".repeat(65), "abcde\udc00"]) {
+  for (const malformed of [null, 123456, "12345x", "🔑".repeat(65), "123456 "]) {
     const denied = await joinWithPassword(app, room, malformed);
     assert.equal(denied.status, 403);
     assert.equal(denied.body.code, "BAD_PASSWORD");

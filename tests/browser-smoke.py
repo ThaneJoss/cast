@@ -5,7 +5,7 @@
 
 CHROME_BIN can point to an installed Chrome or Chromium executable. Each run
 creates one temporary channel and uses a generated tab as its only capture source.
-Windows exercises a custom channel name and password; other platforms exercise
+Windows exercises a custom channel name and numeric access code; other platforms exercise
 automatic generation. Use --mode custom or --mode generated to select either flow.
 Pass --verify-relay to restrict the second receiver to TURN over TLS on port 443.
 """
@@ -64,16 +64,28 @@ CHECK_COLORS = """async () => {
 }"""
 
 
-async def fill_password(field, password):
+async def fill_access_code(field, code):
     # Playwright includes fill() arguments in timeout diagnostics. Keep the
-    # short-lived password out of the job log, including on failed runs.
+    # short-lived access code out of the job log, including on failed runs.
     try:
-        await field.fill(password)
+        await field.fill(code)
     except Exception:
-        raise RuntimeError("Could not fill the viewing password field") from None
+        raise RuntimeError("Could not fill the viewing code field") from None
 
 
-async def check_fullscreen_password_retry(viewer):
+async def check_code_input(field, *, required):
+    assert await field.is_visible()
+    assert await field.evaluate("""el => el.type === 'text' && el.inputMode === 'numeric' &&
+        el.autocomplete === 'off' && getComputedStyle(el).webkitTextSecurity === 'none'""")
+    assert await field.evaluate("el => el.required") == required
+    for sample in ("0", "0012345678901234", "12A4", "１２３", "1" * 17, ""):
+        await fill_access_code(field, sample)
+        assert await field.input_value() == sample
+        valid = bool(re.fullmatch(r"[0-9]{1,16}", sample)) or (not sample and not required)
+        assert await field.evaluate("el => el.checkValidity()") == valid
+
+
+async def check_fullscreen_code_retry(viewer, access_code):
     # An empty native fullscreen layer can strand an Android WebView. Hold the
     # real authorization request so the in-page progress can be inspected.
     release_join = asyncio.Event()
@@ -84,7 +96,8 @@ async def check_fullscreen_password_retry(viewer):
 
     await viewer.route("**/api/channels/*/join", hold_join, times=1)
     try:
-        await fill_password(viewer.locator("#password"), "wrong!")
+        wrong_code = ("1" if access_code.startswith("0") else "0") + access_code[1:]
+        await fill_access_code(viewer.locator("#join-code"), wrong_code)
         async with viewer.expect_response(lambda r: urlparse(r.url).path.endswith("/join")) as denied:
             await viewer.get_by_role("button", name="全屏观看").click()
             await viewer.locator('#connection-status[data-stage="authorizing"]').wait_for(timeout=5000)
@@ -95,11 +108,11 @@ async def check_fullscreen_password_retry(viewer):
                     rect.height >= innerHeight && !document.fullscreenElement;
             }""")
             release_join.set()
-        assert (await denied.value).status == 403, "Expected the server to reject the wrong password"
+        assert (await denied.value).status == 403, "Expected the server to reject the incorrect numeric code"
         feedback = viewer.locator("#feedback.error")
         await feedback.wait_for(timeout=5000)
         assert await feedback.evaluate("el => el.getBoundingClientRect().top >= 0 && el.getBoundingClientRect().bottom <= innerHeight")
-        assert await viewer.locator("#password").is_editable()
+        assert await viewer.locator("#join-code").is_editable()
         assert await viewer.evaluate("!document.querySelector('video').srcObject && !window.castTestFullscreenFrames.length")
     finally:
         release_join.set()
@@ -196,30 +209,28 @@ async def run(url, mode, startup_only=False, verify_relay=False):
                       if "/api/" in r.url else None)
             await sender.locator('a[href="#send"]').click()
             name_field = sender.locator("#room-name")
-            password_field = sender.locator("#room-password")
-            assert await name_field.input_value() == "" and await password_field.input_value() == ""
+            code_field = sender.locator("#room-code")
+            assert await name_field.input_value() == "" and await code_field.input_value() == ""
+            await check_code_input(code_field, required=False)
             if mode == "custom":
                 custom_name = "浏览器验收 · " + secrets.token_hex(5)
-                # 64 Unicode code points, including an astral character that takes
-                # two UTF-16 code units in the browser.
-                custom_password = "投📺 A9!" + secrets.token_hex(29)
-                assert len(custom_password) == 64
+                custom_code = f"0{secrets.randbelow(10**15):015d}"
                 await name_field.fill(custom_name)
-                await fill_password(password_field, custom_password)
+                await fill_access_code(code_field, custom_code)
             await sender.get_by_role("button", name="开始投屏").click()
             await sender.locator("#reveal, #feedback.error").wait_for(timeout=65000)
             if not await sender.locator("#reveal").count():
                 raise AssertionError({"message": await sender.locator("#feedback").inner_text(),
                                       "signaling": events, "media": await sender.evaluate(MEDIA_STATS)})
             await sender.locator("#reveal").click()
-            password = await sender.locator("#code").inner_text()
+            access_code = await sender.locator("#code").inner_text()
             room = await sender.locator("#channel-name").inner_text()
             if mode == "custom":
                 assert room == custom_name, "Sender changed the chosen channel name"
-                assert password == custom_password, "Sender changed the chosen password"
+                assert access_code == custom_code, "Sender changed the chosen numeric code"
             else:
                 assert room.strip(), "Expected an automatically generated channel name"
-                assert re.fullmatch(r"[0-9]{8}", password), "Expected an eight-digit generated password"
+                assert re.fullmatch(r"[0-9]{8}", access_code), "Expected an eight-digit generated code"
             for index in range(2):
                 context = await browser.new_context()
                 restrict_relay = verify_relay and index == 1
@@ -233,7 +244,8 @@ async def run(url, mode, startup_only=False, verify_relay=False):
                 await viewer.locator('a[href="#receive"]').click()
                 await viewer.get_by_role("button", name=room, exact=False).click()
                 if index == 0:
-                    await check_fullscreen_password_retry(viewer)
+                    await check_code_input(viewer.locator("#join-code"), required=True)
+                    await check_fullscreen_code_retry(viewer, access_code)
                 if index == 1:
                     # Force a valid connection to outlive Chrome's transient
                     # activation, then use the same fullscreen control as a user.
@@ -241,7 +253,7 @@ async def run(url, mode, startup_only=False, verify_relay=False):
                         await asyncio.sleep(6)
                         await route.continue_()
                     await viewer.route("**/api/channels/*/join", slow_join, times=1)
-                await fill_password(viewer.locator("#password"), password)
+                await fill_access_code(viewer.locator("#join-code"), access_code)
                 await viewer.get_by_role("button", name="全屏观看").click()
                 await viewer.wait_for_function("""() => {
                   const video = document.querySelector('video');
@@ -269,7 +281,7 @@ async def run(url, mode, startup_only=False, verify_relay=False):
                     # The channel remains live throughout the viewer's retry.
                     await viewer.evaluate("document.querySelector('video').srcObject.getVideoTracks()[0].dispatchEvent(new Event('ended'))")
                     await viewer.locator("#retry-media").wait_for(timeout=5000)
-                    assert not await viewer.locator("#password").is_visible()
+                    assert not await viewer.locator("#join-code").is_visible()
                     await viewer.locator("#retry-media").click()
                     await viewer.wait_for_function("""() => document.querySelector('video')?.videoWidth > 0 &&
                         !document.querySelector('#viewer').classList.contains('waiting')""", timeout=55000)

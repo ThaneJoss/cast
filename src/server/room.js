@@ -1,3 +1,4 @@
+import { isAccessCode } from "../access-code.js";
 import {
   LEASE_MS, MAX_VIEWERS, digest, directoryStub, failure, json, publicError, rateLimited,
 } from "./http.js";
@@ -118,8 +119,8 @@ export class Room {
   async create(id, body) {
     const name = channelName(id, body.name);
     const password = body.password === undefined || body.password === "" ? randomPassword() : body.password;
-    if (!validPassword(password)) {
-      throw failure(400, "INVALID_PASSWORD", "观看口令需为 6 至 64 个字符，不能全为空白或包含控制字符。");
+    if (!isAccessCode(password)) {
+      throw failure(400, "INVALID_PASSWORD", "观看口令需为 1 至 16 位数字（0–9）。");
     }
     const publication = validatePublication(body.sessionDescription, body.tracks);
     const token = crypto.randomUUID();
@@ -196,7 +197,9 @@ export class Room {
     }
     if (room.attempts[client]?.count >= 5 || room.attempts.total?.count >= 80) throw rateLimited();
     let matches = false;
-    if (validPassword(password)) {
+    // Live rooms may still have a 64-code-point passphrase. Compare its original
+    // MAC, rejecting lone surrogates before UTF-8 can replace them with U+FFFD.
+    if (typeof password === "string" && password.length > 0 && password.length <= 128 && !controlCharacters.test(password)) {
       const actual = new Uint8Array(await this.signPassword(room.id, password));
       const expected = new Uint8Array(room.passwordMac);
       let difference = 0;
@@ -210,7 +213,7 @@ export class Room {
       room.attempts[key] = bucket;
     }
     await this.save(room);
-    throw failure(403, "BAD_PASSWORD", "密码不正确，请向发送端确认。");
+    throw failure(403, "BAD_PASSWORD", "口令不正确，请向发送端确认。");
   }
 
   async save(room) {
@@ -280,11 +283,6 @@ function channelName(id, input = "") {
   if (!name) return `投屏 ${id.slice(0, 6).toUpperCase()}`;
   if ([...name].length > 32 || /^[\s\p{Default_Ignorable_Code_Point}]+$/u.test(name)) throw invalid();
   return name;
-}
-
-function validPassword(password) {
-  return typeof password === "string" && password.trim().length > 0 &&
-    !controlCharacters.test(password) && /^[\s\S]{6,64}$/u.test(password);
 }
 
 function randomPassword() {
