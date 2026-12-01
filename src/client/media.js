@@ -1,40 +1,28 @@
+import { connectionCheckInterval, isInboundVideo, isTransportConnected, withRequestDeadline } from "#browser/transport-runtime.js";
+
 const apiRoot = "/api/channels";
 const abortError = () => new DOMException("操作已取消", "AbortError");
 
 async function request(path, { body, token, signal, keepalive = false } = {}) {
-  if (signal?.aborted) throw signal.reason ?? abortError();
-  // Android WebView 75 supports AbortController but lacks AbortSignal.any and timeout.
-  const controller = new AbortController();
-  const cancel = () => controller.abort();
-  signal?.addEventListener("abort", cancel);
-  let timedOut = false;
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    cancel();
-  }, 15_000);
-  let response;
-  let data;
-  try {
-    response = await fetch(path, {
-      method: body === undefined ? "GET" : "POST",
-      headers: {
-        ...(body !== undefined && { "Content-Type": "application/json" }),
-        ...(token && { Authorization: `Bearer ${token}` }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: "no-store",
-      keepalive,
-      signal: controller.signal,
-    });
-    data = await response.json().catch(() => null);
-  } catch {
-    if (!controller.signal.aborted) throw new Error("无法连接投屏服务，请检查网络。");
-  } finally {
-    clearTimeout(timeout);
-    signal?.removeEventListener("abort", cancel);
-  }
-  if (signal?.aborted) throw signal.reason ?? abortError();
-  if (timedOut) throw new Error("服务响应超时，请重试。");
+  const { response, data } = await withRequestDeadline(signal, 15_000, async requestSignal => {
+    let response;
+    try {
+      response = await fetch(path, {
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          ...(body !== undefined && { "Content-Type": "application/json" }),
+          ...(token && { Authorization: `Bearer ${token}` }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: "no-store",
+        keepalive,
+        signal: requestSignal,
+      });
+    } catch (cause) {
+      throw new Error("无法连接投屏服务，请检查网络。", { cause });
+    }
+    return { response, data: await response.json().catch(() => null) };
+  });
   if (!response.ok || !data) {
     const error = new Error(data?.error || "投屏服务暂时不可用，请重试。");
     error.status = response.status;
@@ -119,10 +107,7 @@ export async function watchRoom(id, password, options = {}) {
     // The UI can already be fullscreen. Give it the diagnostic methods as soon
     // as the server authorizes this seat, including for connections that fail.
     const reporters = {
-      reportFirstFrame: () => {
-        session.renderedFrame = true;
-        session.report("first-frame");
-      },
+      reportFirstFrame: () => session.report("first-frame"),
       reportNoFrame: () => session.report("no-frame"),
       reportFullscreen: () => session.report("fullscreen"),
       reportNeedsPlay: () => session.report("needs-play"),
@@ -134,8 +119,7 @@ export async function watchRoom(id, password, options = {}) {
       stream.addTrack(track);
       if (track.kind === "video") {
         session.watchVideo(track, "视频轨道已停止传输。");
-        // Attach immediately: some WebViews receive frames before their aggregate
-        // connectionState changes. Only the authenticated offer can create this track.
+        // A verified subscription can deliver media before signaling finishes.
         options.onStream?.(stream);
       }
     });
@@ -185,7 +169,7 @@ async function playbackFacts(pc) {
   if (local?.candidateType === "relay" && ["udp", "tcp", "tls"].includes(local.relayProtocol)) {
     report.relayProtocol = local.relayProtocol;
   }
-  const inbound = rows.filter(row => row.type === "inbound-rtp" && (row.kind ?? row.mediaType) === "video");
+  const inbound = rows.filter(isInboundVideo);
   if (inbound.some(row => typeof row.bytesReceived === "number")) {
     report.received = inbound.some(row => row.bytesReceived > 0);
   }
@@ -269,22 +253,19 @@ class MediaSession {
 
   async waitForConnection() {
     const pc = this.pc;
-    const ready = async () => {
-      const dtls = (pc.getReceivers?.() ?? []).map(receiver => receiver.transport?.state).filter(Boolean);
-      const states = [pc.connectionState, pc.iceConnectionState, ...dtls];
+    const ready = () => {
+      const dtlsStates = (pc.getReceivers?.() ?? []).map(receiver => receiver.transport?.state).filter(Boolean);
+      const states = [pc.connectionState, pc.iceConnectionState, ...dtlsStates];
       if (states.includes("failed") || states.includes("closed")) throw new Error("媒体安全连接未能建立。");
       if (states.includes("disconnected")) return false;
-      if (this.renderedFrame) return true;
-      if (pc.connectionState === "connected") return true;
-      const iceReady = ["connected", "completed"].includes(pc.iceConnectionState);
-      if (iceReady && (dtls.includes("connected") || (!pc.connectionState && !dtls.length))) return true;
-      // Some old engines leave connectionState at "connecting" even after video
-      // arrives. Inbound RTP proves encrypted media made it across the transport.
-      if (!this.playbackStep) return false;
-      return (await playbackFacts(pc).catch(() => ({}))).received === true;
+      return isTransportConnected(pc, {
+        dtlsStates,
+        firstFrame: this.reported?.has("first-frame") ?? false,
+        readPlaybackFacts: this.playbackStep ? () => playbackFacts(pc) : undefined,
+      });
     };
     await this.waitForState(["connectionstatechange", "iceconnectionstatechange"], ready,
-      25_000, "视频网络连接超时，请切换网络后重试。", 1_000);
+      25_000, "视频网络连接超时，请切换网络后重试。", connectionCheckInterval);
   }
 
   waitForState(events, isReady, timeout, timeoutMessage, pollInterval) {

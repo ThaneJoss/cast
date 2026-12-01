@@ -1,27 +1,9 @@
+import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { withRequestDeadline } from "#browser/transport-runtime.js";
+import { hostCandidate, relayCandidate, trialRelay, setupReceiver, supplyBrowser } from "./helpers/media-fixture.js";
 import { listRooms, publishScreen, watchRoom } from "../src/client/media.js";
-
-function supplyBrowser(t, peer, configured = () => {}) {
-  const globals = {
-    window: new EventTarget(),
-    RTCPeerConnection: class { constructor(configuration) { configured(configuration); return peer; } },
-    MediaStream: class {
-      tracks = [];
-      addTrack(track) { this.tracks.push(track); }
-      getTracks() { return this.tracks; }
-      getVideoTracks() { return this.tracks.filter(track => track.kind === "video"); }
-    },
-  };
-  for (const [key, value] of Object.entries(globals)) {
-    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
-    Object.defineProperty(globalThis, key, { configurable: true, value });
-    t.after(() => {
-      if (previous) Object.defineProperty(globalThis, key, previous);
-      else delete globalThis[key];
-    });
-  }
-}
 
 test("a cancelled join releases a late seat exactly once without applying its offer", async (t) => {
   const peer = Object.assign(new EventTarget(), { close: t.mock.fn(), setRemoteDescription: t.mock.fn() });
@@ -54,7 +36,7 @@ test("a cancelled join releases a late seat exactly once without applying its of
   assert.equal(peer.setRemoteDescription.mock.callCount(), 0);
 });
 
-async function startPublication(t, options = {}, iceOnly = false) {
+async function startPublication(t, options = {}) {
   const tracks = ["video", "audio"].map(kind => Object.assign(new EventTarget(), {
     kind, readyState: "live", stop: t.mock.fn(),
   }));
@@ -68,14 +50,6 @@ async function startPublication(t, options = {}, iceOnly = false) {
     setLocalDescription() { this.localDescription = gathered; },
     setRemoteDescription: t.mock.fn(), close: t.mock.fn(),
   });
-  if (iceOnly) {
-    delete peer.connectionState;
-    peer.iceConnectionState = "checking";
-    peer.setRemoteDescription = () => setImmediate(() => {
-      peer.iceConnectionState = "completed";
-      peer.dispatchEvent(new Event("iceconnectionstatechange"));
-    });
-  }
   supplyBrowser(t, peer);
   const calls = [];
   const leave = Promise.withResolvers();
@@ -144,98 +118,23 @@ for (const [label, options, expected] of [
   });
 }
 
-test("an ICE-only peer can connect using a local SDP without toJSON", async (t) => {
-  const { peer, publication, leave, calls } = await startPublication(t, {}, true);
-  assert.equal(peer.iceConnectionState, "completed");
-  assert.ok(calls.some(call => call.path.endsWith("/ready")));
-  leave.resolve(Response.json({ ok: true }));
-  assert.equal(await publication.stop(), true);
-});
-
-test("discovery cancels and times out with WebView 75's minimal AbortController contract", async (t) => {
-  class LegacySignal extends EventTarget { aborted = false; }
-  class LegacyController {
-    signal = new LegacySignal();
-    abort() {
-      if (this.signal.aborted) return;
-      this.signal.aborted = true;
-      this.signal.dispatchEvent(new Event("abort"));
-    }
-  }
-  for (const [key, value] of [["AbortController", LegacyController], ["AbortSignal", LegacySignal]]) {
-    const original = Object.getOwnPropertyDescriptor(globalThis, key);
-    Object.defineProperty(globalThis, key, { configurable: true, value });
-    t.after(() => Object.defineProperty(globalThis, key, original));
-  }
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const controller = new LegacyController();
-  const remove = t.mock.method(controller.signal, "removeEventListener");
-  t.mock.method(globalThis, "fetch", async (path, { signal }) => new Promise((resolve, reject) => {
-    signal.addEventListener("abort", () => reject(new Error("fetch aborted")));
+test("a caller can cancel directory discovery while the request is in flight", async (t) => {
+  t.mock.method(globalThis, "fetch", (path, { signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason));
   }));
-  const cancelled = listRooms({ signal: controller.signal });
-  controller.abort();
-  await assert.rejects(cancelled, { name: "AbortError" });
-  assert.equal(remove.mock.callCount(), 1);
-
-  const timedOut = listRooms();
-  t.mock.timers.tick(15_000);
-  await assert.rejects(timedOut, /服务响应超时/);
+  const controller = new AbortController();
+  const pending = listRooms({ signal: controller.signal });
+  const reason = new DOMException("已离开通道列表", "AbortError");
+  controller.abort(reason);
+  await assert.rejects(pending, error => error === reason);
 });
 
-const hostCandidate = "a=candidate:1 1 udp 1 192.0.2.1 5000 typ host\r\n";
-const relayCandidate = "a=candidate:2 1 udp 2 192.0.2.2 8000 typ relay\r\n";
-const trialRelay = { urls: ["turns:turn.example:443?transport=tcp"], username: "temporary", credential: "secret" };
-
-function setupReceiver(t, { iceServers, badOffer = false, dtlsState, relayDelay = 0, heartbeatError, noStats = false } = {}) {
-  const gatherStarted = Promise.withResolvers();
-  const track = Object.assign(new EventTarget(), { kind: "video", stop: t.mock.fn() });
-  const configurations = [];
-  const peer = Object.assign(new EventTarget(), {
-    // This engine's aggregate state lags behind media that is already arriving.
-    connectionState: "connecting", iceConnectionState: "connected", iceGatheringState: "complete",
-    getReceivers: () => [{ transport: dtlsState ? { state: dtlsState } : undefined }],
-    getStats: async () => new Map([
-      ["dtls", { type: "transport", selectedCandidatePairId: "pair" }],
-      ["pair", { type: "candidate-pair", localCandidateId: "local" }],
-      ["local", { type: "local-candidate", candidateType: "relay", relayProtocol: "tls", address: "private.example" }],
-      ["video", { type: "inbound-rtp", mediaType: "video", bytesReceived: 123, framesDecoded: 1 }],
-    ]),
-    setRemoteDescription() {
-      if (badOffer) throw new DOMException("Unsupported format", "InvalidAccessError");
-      this.dispatchEvent(Object.assign(new Event("track"), { track }));
-    },
-    createAnswer: () => ({ type: "answer", sdp: "v=0\r\n" }),
-    setLocalDescription(answer) {
-      this.localDescription = { type: answer.type, sdp: answer.sdp + hostCandidate };
-      if (relayDelay) {
-        this.iceGatheringState = "gathering";
-        setTimeout(() => {
-          this.localDescription.sdp += relayCandidate;
-          this.iceGatheringState = "complete";
-          this.dispatchEvent(new Event("icegatheringstatechange"));
-        }, relayDelay);
-      }
-      gatherStarted.resolve();
-    },
-    close: t.mock.fn(),
-  });
-  if (noStats) delete peer.getStats;
-  supplyBrowser(t, peer, config => configurations.push(config));
-  const calls = [];
-  t.mock.method(globalThis, "fetch", async (path, init) => {
-    calls.push({ operation: path.split("/").pop(), body: init.body && JSON.parse(init.body), headers: init.headers });
-    if (path.endsWith("/join")) return Response.json({
-      token: "seat", sessionDescription: { type: "offer", sdp: "private offer" }, iceServers,
-    });
-    if (path === "/api/ice") return Response.json({ iceServers: [] });
-    if (path.endsWith("/heartbeat") && heartbeatError) {
-      return Response.json({ error: "状态已改变", code: heartbeatError.code }, { status: heartbeatError.status });
-    }
-    return Response.json({ ok: true });
-  });
-  return { calls, configurations, peer, gatherStarted };
-}
+test("a timed out request reports the deadline even if its operation swallowed the abort", async () => {
+  const request = withRequestDeadline(undefined, 10, signal =>
+    new Promise(resolve => signal.addEventListener("abort", () => resolve(null))));
+  // Native AbortSignal.timeout does not keep Node's event loop alive on its own.
+  await Promise.all([assert.rejects(request, /服务响应超时/), delay(25)]);
+});
 
 test("authorized TURN gathering includes a late relay and attaches video before signaling finishes", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -271,7 +170,7 @@ test("authorized TURN gathering includes a late relay and attaches video before 
     const reports = calls.filter(call => call.operation === "playback");
     assert.deepEqual(reports.map(call => call.body.event), ["transport", "first-frame", "fullscreen", "needs-play"]);
     assert.equal(reports[1].headers.Authorization, "Bearer seat");
-    assert.deepEqual(reports[1].body, { event: "first-frame", step: "play", ice: "connected", connection: "connecting",
+    assert.deepEqual(reports[1].body, { event: "first-frame", step: "play", ice: "connected", connection: "connected",
       candidate: "relay", relayProtocol: "tls", received: true, decoded: true });
   } finally {
     await session.stop();
@@ -304,6 +203,22 @@ test("an unreachable relay can fall back to a gathered direct route", async (t) 
   await session.stop();
 });
 
+test("waiting for connection state observes a later connected event", async (t) => {
+  const { peer, calls } = setupReceiver(t, { iceServers: [], noStats: true });
+  peer.connectionState = "connecting";
+  const signalingFinished = Promise.withResolvers();
+  const pending = watchRoom("room", "password", {
+    onProgress: stage => { if (stage === "connecting") signalingFinished.resolve(); },
+  });
+  await signalingFinished.promise;
+  await new Promise(setImmediate);
+  assert.equal(calls.some(call => call.body?.event === "transport"), false);
+  peer.connectionState = "connected";
+  peer.dispatchEvent(new Event("connectionstatechange"));
+  const session = await pending;
+  await session.stop();
+});
+
 test("received RTP counters do not override a failed DTLS transport", async (t) => {
   const { calls } = setupReceiver(t, { iceServers: [], dtlsState: "failed" });
   let reporters;
@@ -317,7 +232,7 @@ test("received RTP counters do not override a failed DTLS transport", async (t) 
   assert.equal(reports[1].body.step, "connect");
 });
 
-test("an authorized viewer can report real fullscreen and prove playback before transport state catches up", async (t) => {
+test("an authorized viewer can report real fullscreen and the first frame before signaling finishes", async (t) => {
   const { calls } = setupReceiver(t, { iceServers: [], noStats: true });
   let reporters;
   const session = await watchRoom("room", "password", {

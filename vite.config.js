@@ -1,13 +1,13 @@
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { defineConfig } from "vite";
+import browserBuild from "#browser/build.json" with { type: "json" };
 
 export default defineConfig({
   plugins: [cloudflare()],
   environments: {
     client: {
       build: {
-        // The receiving tablet runs Android WebView 75. Worker code targets workerd separately.
-        target: "chrome75",
+        target: browserBuild.target,
         rolldownOptions: {
           input: { app: "app.js" },
           output: { entryFileNames: "[name].js" },

@@ -1,4 +1,5 @@
 import { captureScreen, listRooms, publishScreen, watchRoom } from "./src/client/media.js";
+import { observeFirstFrame, releaseFullscreen } from "#browser/video-presentation.js";
 
 const app = document.getElementById("active-view");
 const landing = document.getElementById("home-view");
@@ -316,7 +317,7 @@ function joinForm(room, { error, passwordToRetry } = {}) {
   let failed = false;
   let noFrameTimer;
   let quietTimer;
-  let frameCallback;
+  let frameObserver;
   let attemptedPassword;
 
   function showControls() {
@@ -347,7 +348,7 @@ function joinForm(room, { error, passwordToRetry } = {}) {
   }
 
   function firstFrame() {
-    if (signal.aborted || failed || frameShown || video.paused || video.readyState < 2 || !video.videoWidth) return;
+    if (signal.aborted || failed || frameShown) return;
     frameShown = true;
     clearTimeout(noFrameTimer);
     viewer.classList.remove("waiting");
@@ -376,7 +377,7 @@ function joinForm(room, { error, passwordToRetry } = {}) {
     waitForFrame();
     try {
       await video.play();
-      firstFrame();
+      frameObserver?.check();
     } catch (cause) {
       if (signal.aborted || failed || frameShown) return;
       clearTimeout(noFrameTimer);
@@ -398,9 +399,6 @@ function joinForm(room, { error, passwordToRetry } = {}) {
     if (signal.aborted || video.srcObject === stream) return;
     viewer.classList.add("has-stream");
     video.srcObject = stream;
-    if (typeof video.requestVideoFrameCallback === "function") {
-      frameCallback = video.requestVideoFrameCallback(firstFrame);
-    }
     startVideo();
   }
 
@@ -423,16 +421,11 @@ function joinForm(room, { error, passwordToRetry } = {}) {
     frameShown = false;
     clearTimeout(quietTimer);
     clearTimeout(noFrameTimer);
+    frameObserver?.cancel();
     video.srcObject = null;
     viewer.classList.remove("has-stream", "quiet");
     viewer.classList.add("waiting", "expanded");
-    // Removing the native fullscreen element also releases hosts whose
-    // exitFullscreen() promise can stay pending after the media disconnects.
-    if (document.fullscreenElement === viewer) {
-      const parent = viewer.parentNode;
-      viewer.remove();
-      parent.appendChild(viewer);
-    }
+    releaseFullscreen(viewer);
     message.hidden = retry.hidden = false;
     full.hidden = play.hidden = true;
     status.textContent = reason;
@@ -463,6 +456,7 @@ function joinForm(room, { error, passwordToRetry } = {}) {
     viewer.focus({ preventScroll: true });
     progress("joining", "正在加入通道…");
     try {
+      frameObserver = observeFirstFrame(video, firstFrame);
       session = await watchRoom(room.id, password, {
         signal, onAuthorized: receiveReporters, onStream: attachStream, onProgress: progress, onEnd: sessionEnded,
       });
@@ -487,7 +481,6 @@ function joinForm(room, { error, passwordToRetry } = {}) {
   viewer.addEventListener("pointermove", showControls);
   viewer.addEventListener("pointerdown", showControls);
   viewer.addEventListener("keydown", showControls);
-  for (const event of ["loadeddata", "playing", "timeupdate", "resize"]) video.addEventListener(event, firstFrame);
   function onKeyDown(event) {
     if (event.key === "Escape" && !document.fullscreenElement && frameShown) {
       viewer.classList.remove("expanded");
@@ -508,7 +501,7 @@ function joinForm(room, { error, passwordToRetry } = {}) {
     document.removeEventListener("fullscreenchange", onFullscreenChange);
     clearTimeout(quietTimer);
     clearTimeout(noFrameTimer);
-    if (frameCallback !== undefined) video.cancelVideoFrameCallback(frameCallback);
+    frameObserver?.cancel();
     video.srcObject = null;
   }, { once: true });
   document.getElementById("return-list").onclick = () => receiver();

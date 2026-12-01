@@ -1,4 +1,4 @@
-// Keep this loader readable by WebViews that cannot parse the application module.
+// Keep recovery controls available even if the application module cannot load.
 (function () {
   var root = document.documentElement;
   var feedback = document.getElementById("startup-feedback");
