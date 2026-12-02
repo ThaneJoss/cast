@@ -17,14 +17,14 @@ function startView() {
 
 function home() {
   startView();
-  document.title = "映渡 · 网页投屏";
+  document.title = "同屏 · 网页投屏";
   app.hidden = true;
   app.textContent = "";
   landing.hidden = false;
 }
 
 function workspace(title, subtitle, panel, layout = "") {
-  document.title = `${title} · 映渡`;
+  document.title = `${title} · 同屏`;
   app.innerHTML = `<div class="workspace ${layout}"><a class="back" href="#home">${icon("back")}返回首页</a>
     <h1 tabindex="-1">${title}</h1><p class="intro">${subtitle}</p>${panel}</div>`;
   landing.hidden = true;

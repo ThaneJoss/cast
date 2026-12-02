@@ -1,4 +1,4 @@
-# 映渡
+# 同屏
 
 用 Windows Chrome 共享屏幕、窗口或标签页，在另一台电脑或安卓平板上凭口令观看。发送端上传一路 WebRTC 媒体，Cloudflare Realtime SFU 为每个接收端转发。双方可以使用不同网络。
 
@@ -35,7 +35,7 @@ npm run build
 - `SFU_APP_ID` 和 `SFU_APP_SECRET` 用于 SFU。已有部署应保留 `TURN_KEY_ID` 和 `TURN_KEY_SECRET` 两个 Worker secrets，供服务端撤销升级前签发的中继凭据。
 - 服务端接受已加入接收端上报的连接、首帧、需要手动播放、进入原生全屏和故障状态，在 Worker 日志中以 `viewer_playback` 记录。字段仅包含限定的阶段、连接状态、候选类型、协议以及是否收到或解码视频等布尔值。
 - `wrangler.jsonc` 定义生产 Worker `cast`、正式域名和运行时绑定。`exports` 沿用两个已有 SQLite 类 `Room`、`Directory`，分别对应 `ROOMS` 和 `DIRECTORY`。[Durable Object 类声明](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/)
-- 功能分支通过中文 PR 合入 `main`。GitHub Actions 运行 `npm test` 和 `npm run build`。维护者手动发布时，在获准的环境中执行 `npm ci && npm test && npm run build`，再用 `npm run deploy` 发布刚验证的产物。[GitHub CI](https://github.com/ThaneJoss/github-ci)
+- 功能分支通过中文 PR 合入 `main`。GitHub Actions 运行 `npm test` 和 `npm run build`。合入 `main` 后，Cloudflare Workers Builds 自动发布到生产环境。[GitHub CI](https://github.com/ThaneJoss/github-ci)
 
 Realtime 按接收端出站流量计量。以平均 4 Mbps 计算，每台接收设备观看一小时约产生 1.8 GB 流量。[Realtime 定价](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)
 
@@ -54,6 +54,6 @@ python tests/browser-smoke.py https://cast.thanejoss.com
 
 原生 PR 评论和提交检查由 Workers Builds 的 GitHub 集成提供。接入时授权 Cloudflare Workers & Pages GitHub App 访问 `ThaneJoss/cast`，将仓库连接至已有的 `cast` Worker，根目录选仓库根，生产分支选 `main`。配置好下述命令后启用非生产分支构建。Cloudflare 在构建触发后回报状态。Cloudflare 检查可作为普通状态显示，GitHub 合并规则无需调整。[GitHub 集成](https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/github-integration/) · [构建设置](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/)
 
-仅需构建结果时，Cloudflare Workers Builds 的 Build command 使用 `npm test`；生产 Deploy command 和非生产 Preview command 都使用 `npm run build`。这个脚本生成产物并执行 dry-run，不上传 Worker、不发布生产，也不创建可访问的预览。维护者手动发布仍使用单独的 `npm run deploy`。四项 SFU、TURN 密钥保留在 Worker 上。PR 构建环境缺少这些值时，Vite 会提示缺少密钥，打包和 dry-run 仍可完成。
+Cloudflare Workers Builds 的 Build command 使用 `npm test`。生产分支 `main` 的 Deploy command 使用 `npm run build && npm run deploy`，测试通过后构建并发布。PR 的非生产 Preview command 使用 `npm run build`，测试通过后构建并执行 dry-run，不发布。四项 SFU、TURN 密钥保留在 Worker 上。PR 构建环境缺少这些值时，Vite 会提示缺少密钥，打包和 dry-run 仍可完成。
 
 Wrangler 4.169.1 的 `wrangler preview` 没有 dry-run。若控制台要求通过真实 Preview 命令才能启用该触发器，应在确认支持只构建的命令后再启用。上述 dry-run 仅验证打包，PR 不会获得可访问的 Preview URL。[分支构建](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/)
