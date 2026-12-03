@@ -59,7 +59,7 @@ test("a cancelled join releases a late seat exactly once without applying its of
   assert.equal(peer.setRemoteDescription.mock.callCount(), 0);
 });
 
-async function startPublication(t, options = {}, iceOnly = false, fallbackDemand = []) {
+async function startPublication(t, options = {}, iceOnly = false, fallbackDemand = [], demandWatch) {
   const tracks = ["video", "audio"].map(kind => Object.assign(new EventTarget(), {
     kind, readyState: "live", stop: t.mock.fn(),
   }));
@@ -91,8 +91,9 @@ async function startPublication(t, options = {}, iceOnly = false, fallbackDemand
       id: "channel-2", name: "投屏", password: "12345678", token: "owner", sessionDescription: answer,
     });
     if (path.endsWith("/leave")) return leave.promise;
+    if (path.endsWith("/demand") && demandWatch) return demandWatch(init);
     if (path.endsWith("/ready") || path.endsWith("/heartbeat")) {
-      return Response.json({ viewers: 1, fallbackDemand: fallbackDemand.shift() });
+      return Response.json({ viewers: 1, fallbackDemand: fallbackDemand.shift(), demandWatch: demandWatch ? true : undefined });
     }
     return Response.json({ ok: true });
   });
@@ -197,7 +198,7 @@ const trialRelay = { urls: ["turns:turn.example:443?transport=tcp"], username: "
 
 function setupReceiver(t, {
   iceServers, badOffer = false, dtlsState, relayDelay = 0, heartbeatError, noStats = false,
-  rejectKeepalive = false, leaveResponse, fallbackMime, fallbackResponse, answerResponse, diagnosticId, unavailableAck, decoderStallAck,
+  rejectKeepalive = false, leaveResponse, fallbackMime, fallbackResponse, answerResponse, diagnosticId, unavailableAck, decoderStallAck, joinResponse,
   sessionDescription = { type: "offer", sdp: "private offer" },
 } = {}) {
   const gatherStarted = Promise.withResolvers();
@@ -242,7 +243,7 @@ function setupReceiver(t, {
     const body = init.body && JSON.parse(init.body);
     calls.push({ operation: path.split("/").pop(), body, headers, mode, keepalive });
     if (keepalive && rejectKeepalive) throw new TypeError("Failed to fetch");
-    if (path.endsWith("/join")) return Response.json({
+    if (path.endsWith("/join")) return joinResponse ?? Response.json({
       token: "seat", sessionDescription, iceServers, fallbackMime, diagnosticId,
     });
     if (path.endsWith("/fallback")) return fallbackResponse ?? Response.json({ ok: true, fallbackMime });
@@ -313,7 +314,7 @@ test("authorized TURN gathering includes a late relay and attaches video before 
   const session = await pending;
   try {
     assert.equal(session.stream, earlyStream);
-    assert.deepEqual(stages, ["authorizing", "negotiating", "gathering", "connecting", "waiting-video"]);
+    assert.deepEqual(stages, ["authorizing", "negotiating", "gathering", "recovering", "connecting", "waiting-video"]);
     assert.ok(calls.find(call => call.operation === "answer").body.sessionDescription.sdp.includes(relayCandidate));
     session.reportFirstFrame();
     session.reportFirstFrame();
@@ -519,7 +520,7 @@ for (const failure of ["offer", "no-offer", "candidates", "SFU answer"]) {
       assert.equal(config.token, "seat");
       assert.equal(config.mime, segmentMimes[1]);
       assert.equal(config.signal.aborted, false);
-      assert.deepEqual(calls.filter(c => c.operation === "join").map(c => c.body), [{ password: "01", supportsFallback: true }]);
+      assert.deepEqual(calls.filter(c => c.operation === "join").map(c => c.body), [{ password: "01", supportsFallback: true, fastStart: true }]);
       assert.deepEqual(calls.filter(c => c.operation === "fallback").map(c => c.headers.Authorization), ["Bearer seat"]);
       const switched = calls.find(c => c.operation === "fallback").body;
       assert.equal(switched.reason, onFallback.mock.calls[0].arguments[1]);
@@ -539,35 +540,34 @@ for (const failure of ["offer", "no-offer", "candidates", "SFU answer"]) {
   });
 }
 
-test("a blocked play gesture pauses the first-frame deadline; a resumed wait can switch exactly once", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("the three-second fallback and five-second alert still run when playback needs a gesture", async t => {
+  const advance = clickClock(t);
   const { calls, peer } = setupReceiver(t, { iceServers: [], fallbackMime: segmentMimes[0] });
   const onFallback = t.mock.fn();
   const session = await watchRoom("room", "1", { onFallback });
   try {
     session.reportNeedsPlay();
-    t.mock.timers.tick(9_000);
-    await new Promise(setImmediate);
+    advance(2999);
     assert.equal(onFallback.mock.callCount(), 0);
-    session.reportPlayRequested("webrtc");
-    session.reportNeedsPlay("webrtc");
-    t.mock.timers.tick(8_000);
-    await new Promise(setImmediate);
-    assert.equal(onFallback.mock.callCount(), 0);
-    session.reportPlayRequested("webrtc");
-    t.mock.timers.tick(8_000);
+    advance(1);
     await new Promise(setImmediate);
     assert.equal(session.transport, "https");
-    assert.equal(onFallback.mock.calls[0].arguments[1], "first_frame_timeout");
+    session.reportNeedsPlay("https");
+    advance(1999);
+    assert.ok(!calls.some(c => c.body?.event === "startup-timeout"));
+    advance(1);
+    await new Promise(setImmediate);
+    assert.deepEqual(calls.filter(c => c.body?.event === "startup-timeout").map(c => c.body), [
+      { event: "startup-timeout", path: "https", step: "play", reason: "needs_play" },
+    ]);
+    session.reportPlayRequested("https");
+    session.reportFirstFrame("https");
     peer.connectionState = "failed";
     peer.dispatchEvent(new Event("connectionstatechange"));
-    session.stream.getTracks()[0].dispatchEvent(new Event("ended"));
-    t.mock.timers.tick(8_000);
+    advance(8_000);
     await new Promise(setImmediate);
     assert.equal(onFallback.mock.callCount(), 1);
     assert.ok(calls.some(c => c.operation === "heartbeat" && c.headers.Authorization === "Bearer seat"));
-    assert.equal(calls.filter(c => c.body?.event === "play-requested").length, 2);
-    assert.equal(calls.filter(c => c.body?.event === "needs-play").length, 2);
     assert.equal(calls.filter(c => c.operation === "leave").length, 0);
   } finally {
     await session.stop();
@@ -646,25 +646,23 @@ test("leaving during the fallback handshake releases the seat without attaching 
   assert.equal(calls.filter(c => c.operation === "leave").length, 1);
 });
 
-test("a lagging WebView keeps its authorized seat while waiting for a play gesture", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const { calls } = setupReceiver(t, { iceServers: [], fallbackMime: segmentMimes[0], noStats: true });
+test("an older sender can still produce a real SFU frame at 4.9 seconds", async t => {
+  const advance = clickClock(t);
+  const { calls, peer } = setupReceiver(t, { iceServers: [], noStats: true });
   let reports;
-  const onFallback = t.mock.fn();
+  const progress = t.mock.fn();
   const watching = watchRoom("room", "1", {
-    onAuthorized: value => { reports = value; },
-    onStream: () => reports.reportNeedsPlay("webrtc"),
-    onFallback,
+    onAuthorized: value => { reports = value; }, onProgress: progress, onFallback: t.mock.fn(),
   });
   await new Promise(setImmediate);
-  t.mock.timers.tick(30_000);
+  advance(4900);
+  reports.reportFirstFrame("webrtc");
+  advance(1000);
   await new Promise(setImmediate);
-  assert.ok(calls.some(c => c.operation === "heartbeat"));
-  assert.equal(onFallback.mock.callCount(), 0);
-  reports.reportPlayRequested("webrtc");
-  t.mock.timers.tick(8_000);
+  assert.ok(progress.mock.calls.some(c => c.arguments[0] === "recovering"));
+  assert.ok(!calls.some(c => c.body?.event === "startup-timeout" || c.operation === "leave"));
+  peer.dispatchEvent(new Event("iceconnectionstatechange"));
   const session = await watching;
-  assert.equal(session.transport, "https");
   await session.stop();
 });
 
@@ -774,3 +772,145 @@ for (const finish of ["acknowledgement", "deadline", "leave"]) {
     await session.stop();
   });
 }
+
+// The monotonic clock can advance without executing callbacks when a tab is throttled.
+function clickClock(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 10_000;
+  t.mock.method(performance, "now", () => now);
+  return (ms, runTimers = true) => {
+    now += ms;
+    if (runTimers) t.mock.timers.tick(ms);
+  };
+}
+
+for (const outcome of ["accepted", "wrong code", "cancelled"]) {
+  test(`slow admission holds the five-second alert until verified: ${outcome}`, async t => {
+    const advance = clickClock(t);
+    const join = Promise.withResolvers();
+    const { calls, configurations } = setupReceiver(t, { iceServers: [], fallbackMime: segmentMimes[0], joinResponse: join.promise });
+    const cancel = new AbortController(), onFallback = t.mock.fn();
+    const watching = watchRoom("room", "1", { signal: cancel.signal, startedAt: performance.now(), onFallback });
+    advance(5_200);
+    await new Promise(setImmediate);
+    assert.deepEqual(calls.map(c => c.operation), ["join"]);
+    if (outcome === "cancelled") cancel.abort();
+    join.resolve(outcome === "wrong code" ? Response.json({ error: "口令错误", code: "BAD_PASSWORD" }, { status: 403 })
+      : Response.json({ token: "seat", sessionDescription: { type: "offer", sdp: "late" },
+          fallbackMime: segmentMimes[0], iceServers: [], fastStart: true }));
+    if (outcome === "accepted") {
+      // The fixture echoes the advertised MIME type on /fallback.
+      const session = await watching;
+      assert.equal(session.transport, "https");
+      assert.equal(onFallback.mock.callCount(), 1);
+      assert.equal(configurations.length, 0);
+      session.reportFirstFrame();
+      await new Promise(setImmediate);
+      const reports = calls.filter(c => c.operation === "playback").map(c => c.body);
+      assert.equal(reports.filter(r => r.event === "startup-timeout").length, 1);
+      assert.equal(reports.find(r => r.event === "startup-timeout").step, "configure");
+      assert.ok(reports.findIndex(r => r.event === "startup-timeout") < reports.findIndex(r => r.event === "first-frame"));
+      await session.stop();
+    } else {
+      await assert.rejects(watching, outcome === "cancelled" ? { name: "AbortError" } : { code: "BAD_PASSWORD" });
+      assert.equal(calls.filter(c => c.operation === "playback").length, 0);
+      assert.equal(onFallback.mock.callCount(), 0);
+    }
+  });
+}
+
+test("a delayed JavaScript timer still records a frame presented after the five-second click deadline", async t => {
+  const advance = clickClock(t);
+  const { calls } = setupReceiver(t, { iceServers: [] });
+  const session = await watchRoom("room", "1");
+  advance(5_010, false);
+  session.reportFirstFrame();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.filter(c => ["first-frame", "startup-timeout"].includes(c.body?.event)).map(c => c.body.event),
+    ["startup-timeout", "first-frame"]);
+  await session.stop();
+});
+
+for (const firstAttemptMs of [1_000, 5_100]) {
+  test(`a safe SFU retry shares its click's deadline after ${firstAttemptMs} ms`, async t => {
+    const advance = clickClock(t);
+    const { calls, peer } = setupReceiver(t, { iceServers: [] });
+    const options = { startedAt: performance.now(), signal: new AbortController().signal, onFallback() {} };
+    const original = await watchRoom("room", "1", options);
+    advance(firstAttemptMs);
+    peer.iceConnectionState = "failed";
+    peer.dispatchEvent(new Event("iceconnectionstatechange"));
+    assert.equal(await original.stop(), true);
+    assert.equal(calls.filter(c => c.operation === "leave").length, 1);
+    peer.iceConnectionState = "connected";
+    const retry = await watchRoom("room", "1", { ...options, lastAttempt: true });
+    if (firstAttemptMs < 5_000) advance(4_900 - firstAttemptMs);
+    retry.reportFirstFrame();
+    advance(500);
+    await new Promise(setImmediate);
+    assert.equal(calls.filter(c => c.body?.event === "startup-timeout").length, firstAttemptMs >= 5_000 ? 1 : 0);
+    assert.equal(calls.filter(c => c.body?.event === "first-frame").length, 1);
+    await retry.stop();
+  });
+}
+
+for (const status of ["no-candidates", "unsupported", "ready", "unknown"]) {
+  test(`the ICE preflight result ${status} selects the appropriate first route`, async t => {
+    const servers = [{ urls: "stun:stun.example:3478" }];
+    const { peer, configurations } = setupReceiver(t, { iceServers: servers, fallbackMime: segmentMimes[0] });
+    const probe = { status: t.mock.fn(() => status), take: t.mock.fn(() => status === "ready" ? peer : null) };
+    const session = await watchRoom("room", "1", { routeProbe: probe, onFallback() {} });
+    assert.deepEqual(probe.status.mock.calls[0].arguments[0], servers);
+    if (status === "no-candidates" || status === "unsupported") {
+      assert.equal(session.transport, "https");
+      assert.equal(probe.take.mock.callCount(), 0);
+      assert.equal(configurations.length, 0);
+    } else {
+      assert.equal(session.transport, "webrtc");
+      assert.deepEqual(probe.take.mock.calls[0].arguments[0], servers);
+      assert.equal(configurations.length, status === "ready" ? 0 : 1);
+    }
+    await session.stop();
+  });
+}
+
+test("one authorized demand watch can prewarm a publisher while its ordinary heartbeats continue", async t => {
+  const advance = clickClock(t);
+  const status = [];
+  setGlobal(t, "MediaRecorder", class {
+    static isTypeSupported() { return true; }
+    start() { this.state = "recording"; status.push(true); }
+    stop() { this.state = "inactive"; status.push(false); }
+  });
+  const requests = [];
+  const watch = init => {
+    const reply = Promise.withResolvers();
+    requests.push({ init, reply });
+    return reply.promise;
+  };
+  const { calls, publication, leave } = await startPublication(t, {}, false, [false, false, false], watch);
+  assert.equal(requests.length, 1);
+  const [initial] = requests;
+  assert.equal(initial.init.headers.Authorization, "Bearer owner");
+  assert.deepEqual(JSON.parse(initial.init.body), { known: false });
+  advance(16_000);
+  await new Promise(setImmediate);
+  assert.equal(initial.init.signal.aborted, false);
+  assert.ok(calls.some(c => c.path.endsWith("/heartbeat")));
+  assert.equal(requests.length, 1);
+  initial.reply.resolve(Response.json({ fallbackDemand: true }));
+  await new Promise(setImmediate);
+  assert.deepEqual(status, [true]);
+  advance(1);
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(JSON.parse(requests[1].init.body), { known: true });
+  const stopped = publication.stop();
+  assert.equal(requests[1].init.signal.aborted, true);
+  requests[1].reply.resolve(Response.json({ fallbackDemand: true }));
+  leave.resolve(Response.json({ ok: true }));
+  assert.equal(await stopped, true);
+  advance(1_000);
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 2);
+});

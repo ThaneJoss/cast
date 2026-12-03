@@ -8,7 +8,7 @@ const start = 1_800_000_000_000;
 
 // Exercise the real request, alarm and expiry paths with a clock we can
 // advance. A fresh Room instance sees only structured-cloned durable state.
-async function setup(t, { legacyEvents } = {}) {
+async function setup(t, { legacyEvents, ingressDelay = 0 } = {}) {
   let now = start;
   t.mock.method(Date, "now", () => now);
   const logs = [];
@@ -18,7 +18,7 @@ async function setup(t, { legacyEvents } = {}) {
   const token = crypto.randomUUID();
   const viewer = { key: await digest(token), ready: true, supportsFallback: true, expires: start + 60_000 };
   if (legacyEvents) viewer.playbackEvents = legacyEvents;
-  else viewer.playbackHealth = startPlaybackHealth(start);
+  else viewer.playbackHealth = startPlaybackHealth(start - ingressDelay);
   let state;
   const storage = {
     get: async () => structuredClone(state),
@@ -44,16 +44,16 @@ async function setup(t, { legacyEvents } = {}) {
 
 test("an admitted viewer missing all reports raises one critical log and a later frame confirms recovery", async t => {
   const qa = await setup(t);
-  assert.equal(qa.storage.alarmAt, start + 15_000);
+  assert.equal(qa.storage.alarmAt, start + 5_000);
   const admission = qa.logs[0];
   assert.deepEqual(admission, { level: "info", message: "viewer_experience", severity: "info", stage: "authorized",
-    seatId: qa.viewer.playbackHealth.seatId, authorizedAt: start, elapsedMs: 0, path: "webrtc", step: "configure" });
+    seatId: qa.viewer.playbackHealth.seatId, startedAt: start, authorizedAt: start, elapsedMs: 0, path: "webrtc", step: "configure" });
   assert.notEqual(admission.seatId, qa.token);
   assert.notEqual(admission.seatId, startPlaybackHealth(start).seatId);
-  qa.at(8_000);
+  qa.at(3_000);
   assert.equal(await qa.call("heartbeat"), 200);
-  assert.equal(qa.storage.alarmAt, start + 15_000);
-  qa.at(15_000);
+  assert.equal(qa.storage.alarmAt, start + 5_000);
+  qa.at(5_000);
   await qa.alarm();
   await qa.alarm();
   qa.at(19_000);
@@ -62,7 +62,7 @@ test("an admitted viewer missing all reports raises one critical log and a later
   assert.equal(alarm.length, 1);
   assert.equal(alarm[0].severity, "critical");
   assert.equal(alarm[0].reason, "first_frame_unconfirmed");
-  assert.equal(alarm[0].elapsedMs, 15_000);
+  assert.equal(alarm[0].elapsedMs, 5_000);
   assert.equal(alarm[0].seatId, admission.seatId);
   assert.equal(await qa.report({ event: "first-frame", step: "play" }), 200);
   assert.equal(await qa.report({ event: "first-frame", step: "play" }), 200);
@@ -93,25 +93,25 @@ test("a silent viewer whose lease expired while asleep is accounted for before r
   assert.equal(qa.logs.filter(log => log.level === "error").length, 1);
 });
 
-test("time waiting for a user gesture is exempt until a click resumes supervision", async t => {
+test("waiting for a user gesture keeps the original five-second deadline and records why playback is waiting", async t => {
   const qa = await setup(t);
+  qa.at(2_000);
+  await qa.report({ event: "needs-play" });
+  await qa.report({ event: "play-requested" });
   qa.at(4_000);
   await qa.report({ event: "needs-play" });
-  qa.at(22_000);
+  assert.equal(qa.storage.alarmAt, start + 5_000);
+  qa.at(5_000);
   await qa.alarm();
-  assert.equal(qa.logs.some(log => log.level === "error"), false);
+  const timeout = qa.logs.at(-1);
+  assert.equal(timeout.waitingForPlay, true);
+  assert.equal(timeout.source, "server");
+  assert.equal(timeout.thresholdMs, 5_000);
+  assert.equal(timeout.elapsedMs, 5_000);
+  qa.at(12_000);
   await qa.report({ event: "play-requested" });
-  assert.equal(qa.storage.alarmAt, start + 37_000);
-  qa.at(23_000);
-  await qa.report({ event: "needs-play" });
-  qa.at(46_000);
-  await qa.alarm();
-  await qa.report({ event: "play-requested" });
-  assert.equal(qa.logs.some(log => log.level === "error"), false);
-  await qa.call("heartbeat");
-  qa.at(61_000);
-  await qa.alarm();
-  assert.deepEqual(qa.logs.map(log => log.stage), ["authorized", "needs-play", "play-requested", "watchdog"]);
+  await qa.report({ event: "first-frame" });
+  assert.deepEqual(qa.logs.map(log => log.stage), ["authorized", "needs-play", "play-requested", "watchdog", "recovered"]);
 });
 
 test("voluntary departure and normal render do not raise a critical log", async t => {
@@ -135,7 +135,7 @@ test("retriable WebRTC, an authorized HTTPS switch, terminal decode and recovery
   await qa.report({ event: "path-switch", path: "https", reason: "switch" });
   // A delayed WebRTC event cannot confirm the replacement route's screen.
   await qa.report({ event: "first-frame", path: "webrtc" });
-  qa.at(8_000);
+  qa.at(3_000);
   for (let i = 0; i < 2; i++) await qa.report({ event: "failure", path: "https", reason: "decode", step: "play" });
   qa.at(21_000);
   await qa.alarm();
@@ -164,7 +164,7 @@ test("legacy seats retain past first-frame reports and unknown admission time", 
 
 test("an explicit leave before the first frame cancels its pending deadline", async t => {
   const qa = await setup(t);
-  qa.at(7_000);
+  qa.at(4_500);
   assert.equal(await qa.call("leave"), 200);
   qa.at(51_000);
   await qa.alarm();
@@ -183,7 +183,7 @@ test("only the selected fallback can report terminal media failures, and an auto
   qa.at(22_000);
   await qa.report(failed);
   await qa.alarm();
-  assert.equal(qa.logs.some(log => log.level === "error"), false);
+  assert.deepEqual(qa.logs.filter(log => log.level === "error").map(log => [log.stage, log.waitingForPlay]), [["watchdog", true]]);
   await qa.report({ event: "play-requested", path: "https" });
   // A generic close event alone cannot assert the decoder actually failed.
   await qa.report({ event: "failure", path: "https" });
@@ -262,8 +262,8 @@ test("HTTPS decoder stall and resumption are bounded observations independent of
   }
   await qa.report(resumed); // No observed stall yet.
   for (const report of [stalled, stalled, resumed, resumed, stalled]) assert.equal(await qa.report(report), 200);
-  assert.equal(qa.storage.alarmAt, start + 15_000);
-  qa.at(15_000);
+  assert.equal(qa.storage.alarmAt, start + 5_000);
+  qa.at(5_000);
   await qa.alarm();
   await qa.report({ event: "first-frame", path: "https" });
   await qa.report({ event: "failure", path: "https", reason: "stalled" });
@@ -271,4 +271,91 @@ test("HTTPS decoder stall and resumption are bounded observations independent of
     ["info", "authorized"], ["warn", "path-switch"], ["warn", "decoder-stalled"], ["info", "decoder-resumed"],
     ["error", "watchdog"], ["info", "recovered"], ["error", "failure"],
   ]);
+});
+
+test("queueing before admission counts towards startup, and client and server keep one timeout per seat", async t => {
+  const qa = await setup(t, { ingressDelay: 5_600 });
+  assert.deepEqual(qa.logs.map(log => [log.stage, log.elapsedMs]), [["authorized", 5_600], ["watchdog", 5_600]]);
+  assert.equal(qa.logs[0].startedAt, start - 5_600);
+  assert.equal(qa.logs[0].authorizedAt, start);
+  await qa.report({ event: "startup-timeout", path: "webrtc", step: "configure" });
+  await qa.report({ event: "startup-timeout", path: "webrtc", step: "connect" });
+  await qa.report({ event: "first-frame", path: "webrtc" });
+  assert.deepEqual(qa.logs.map(log => log.stage), ["authorized", "watchdog", "recovered"]);
+});
+
+test("a delayed join request can deliver a trusted seat's click timeout before its server deadline", async t => {
+  const qa = await setup(t);
+  qa.at(800);
+  await qa.report({ event: "transport", path: "webrtc", received: true, decoded: true });
+  await qa.call("fallback");
+  const timeout = { event: "startup-timeout", path: "webrtc", step: "configure", reason: "needs_play" };
+  assert.equal(await qa.report(timeout), 200);
+  assert.deepEqual(qa.logs.at(-1), { level: "error", message: "viewer_experience", severity: "critical", stage: "watchdog",
+    seatId: qa.viewer.playbackHealth.seatId, startedAt: start, authorizedAt: start, elapsedMs: 800,
+    path: "https", step: "configure", reason: "first_frame_unconfirmed", source: "client", thresholdMs: 5_000,
+    reportedPath: "webrtc", reportedStep: "configure", waitingForPlay: true });
+  qa.at(8_000);
+  await qa.alarm();
+  await qa.report({ event: "first-frame", path: "https" });
+  await qa.report(timeout);
+  assert.equal(qa.logs.at(-1).stage, "recovered");
+  assert.equal(qa.logs.filter(log => log.level === "error").length, 1);
+  for (const invalid of [
+    { ...timeout, elapsedMs: 5_000 }, { ...timeout, path: "unknown" }, { ...timeout, reason: "decode" },
+    { event: "startup-timeout" }, { event: "failure", reason: "needs_play" },
+  ]) assert.equal(await qa.report(invalid), 400);
+});
+
+test("late delivery retains a historical click timeout without declaring a playing seat down", async t => {
+  const qa = await setup(t);
+  qa.at(2_000);
+  await qa.report({ event: "first-frame", path: "webrtc" });
+  qa.at(3_000);
+  const timeout = { event: "startup-timeout", path: "webrtc", reason: "first_frame_timeout" };
+  await qa.report(timeout);
+  await qa.report(timeout);
+  qa.at(9_000);
+  await qa.alarm();
+  assert.deepEqual(qa.logs.map(log => log.stage), ["authorized", "first-frame", "watchdog"]);
+  assert.equal(qa.logs.at(-1).source, "client");
+  assert.equal(qa.logs.at(-1).alreadyRecovered, true);
+  assert.equal(qa.logs.at(-1).firstFrameAt, start + 2_000);
+  assert.equal((await qa.storage.get()).viewers[0].playbackHealth.hadProblem, false);
+});
+
+for (const paused of [false, true]) {
+  test("an ongoing 15-second seat migrates on wake, autoplay waiting = " + paused, async t => {
+    const qa = await setup(t);
+    const old = await qa.storage.get();
+    const health = old.viewers[0].playbackHealth;
+    delete health.startedAt;
+    health.deadline = paused ? null : start + 15_000;
+    health.waitingForPlay = paused;
+    await qa.storage.put("room", old);
+    qa.at(6_000);
+    await qa.alarm();
+    await qa.alarm();
+    assert.deepEqual(qa.logs.map(log => log.stage), ["authorized", "watchdog"]);
+    assert.equal(qa.logs.at(-1).source, "server");
+    assert.equal(qa.logs.at(-1).elapsedMs, 6_000);
+    assert.equal(!!qa.logs.at(-1).waitingForPlay, paused);
+  });
+}
+
+test("track, downloaded buffers, a path switch and a playback gesture do not extend the initial deadline", async t => {
+  const qa = await setup(t);
+  qa.at(1_000);
+  await qa.report({ event: "transport", path: "webrtc", received: true, decoded: true });
+  qa.at(3_200);
+  await qa.call("fallback");
+  await qa.report({ event: "needs-play", path: "https" });
+  await qa.report({ event: "play-requested", path: "https" });
+  qa.at(4_950);
+  await qa.report({ event: "transport", path: "https", received: true });
+  assert.equal((await qa.storage.get()).viewers[0].playbackHealth.deadline, start + 5_000);
+  assert.equal(qa.storage.alarmAt, start + 5_000);
+  qa.at(5_200);
+  await qa.report({ event: "first-frame", path: "https" });
+  assert.deepEqual(qa.logs.slice(-2).map(log => [log.stage, log.path]), [["watchdog", "https"], ["recovered", "https"]]);
 });

@@ -11,6 +11,9 @@ const gone = () => failure(404, "CHANNEL_GONE", "这个通道已结束，请返�
 const denied = () => failure(401, "INVALID_TOKEN", "连接已失效，请重新加入。");
 const encoder = new TextEncoder();
 const controlCharacters = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/u;
+const FAST_RTC_MS = 1400;
+const FAST_ANSWER_MS = 2500;
+const PREWARM_MS = 6500;
 
 export class Room {
   constructor(ctx, env) {
@@ -29,9 +32,53 @@ export class Room {
   }
 
   fetch(request) {
-    if (new URL(request.url).pathname.endsWith("/segment")) return this.segment(request).catch(publicError);
     const receivedAt = Date.now();
+    const path = new URL(request.url).pathname;
+    if (path.endsWith("/segment")) return this.segment(request).catch(publicError);
+    if (path.endsWith("/demand")) return this.watchDemand(request, receivedAt).catch(publicError);
     return this.run(() => this.handle(request, receivedAt)).catch(publicError);
+  }
+
+  async watchDemand(request, receivedAt) {
+    const key = await bearerKey(request);
+    const body = await request.json();
+    if (typeof body?.known !== "boolean" || Object.keys(body).length !== 1) throw badRequest();
+    const { response, waiting } = await this.run(async () => {
+      const room = await this.storage.get("room");
+      if (!room?.publisher?.ready || room.publisher.expires <= Date.now()) throw gone();
+      if (room.publisher.key !== key) throw denied();
+      if (!room.fallbackMime) throw failure(409, "FALLBACK_UNAVAILABLE", "发送端没有启用兼容线路。");
+      const value = fallbackDemand(room);
+      const remaining = Math.min(receivedAt + 20_000, room.publisher.expires) - Date.now();
+      // Reconnecting replaces the previous poll. No lease is renewed here.
+      this.demandWaiter?.finish();
+      if (value !== body.known || remaining <= 0 || request.signal.aborted) return { response: value };
+      let resolve;
+      const waiting = new Promise(done => { resolve = done; });
+      const waiter = {
+        room,
+        update: committed => {
+          waiter.room = committed;
+          if (!committed.publisher || fallbackDemand(committed) !== body.known) waiter.finish();
+        },
+        finish: () => {
+          if (this.demandWaiter !== waiter) return;
+          this.demandWaiter = undefined;
+          clearTimeout(timer);
+          request.signal.removeEventListener("abort", waiter.finish);
+          const latest = waiter.room;
+          resolve(latest.publisher && latest.publisher.expires > Date.now() ? fallbackDemand(latest) : null);
+        },
+      };
+      this.demandWaiter = waiter;
+      const timer = setTimeout(waiter.finish, remaining);
+      request.signal.addEventListener("abort", waiter.finish, { once: true });
+      // A bare promise here would keep Room.run locked for the entire poll.
+      return { waiting };
+    });
+    const value = waiting ? await waiting : response;
+    if (value === null) throw gone();
+    return json({ fallbackDemand: value });
   }
 
   async segment(request) {
@@ -93,7 +140,8 @@ export class Room {
       else await this.flush(room);
     }
     if (!room.publisher) throw gone();
-    if (action === "join") return this.join(room, body.password, request.headers.get("X-Client-Key"), fallbackJoin, receivedAt);
+    if (action === "join") return this.join(room, body.password, request.headers.get("X-Client-Key"),
+      fallbackJoin, receivedAt, fallbackJoin && body.fastStart === true);
 
     const key = await bearerKey(request);
     const isPublisher = room.publisher.key === key;
@@ -103,7 +151,10 @@ export class Room {
       case "playback": {
         if (isPublisher) throw denied();
         const report = playbackReport(body);
-        if (recordPlayback(room, participant, report, Date.now())) await this.save(room);
+        const changed = recordPlayback(room, participant, report, Date.now());
+        const endPrewarm = participant.warmUntil && report.event === "first-frame" && (report.path ?? "webrtc") === "webrtc";
+        if (endPrewarm) delete participant.warmUntil;
+        if (changed || endPrewarm) await this.save(room);
         return json({ ok: true });
       }
       case "ready":
@@ -112,7 +163,7 @@ export class Room {
         participant.expires = Date.now() + LEASE_MS;
         room.directorySync = Date.now();
         await this.flush(room);
-        return json({ viewers: room.viewers.length, fallbackDemand: fallbackDemand(room) });
+        return json({ viewers: room.viewers.length, fallbackDemand: fallbackDemand(room), ...(room.fallbackMime && { demandWatch: true }) });
       case "heartbeat":
         if (!participant.ready) throw failure(409, "NOT_READY", "请先完成媒体连接。");
         participant.expires = Date.now() + LEASE_MS;
@@ -125,6 +176,7 @@ export class Room {
         if (Object.keys(body).some(key => key !== "reason" && key !== "step")) throw badRequest();
         const report = playbackReport({ event: "path-switch", path: "https", reason: "switch", ...body });
         participant.fallback = true;
+        delete participant.warmUntil;
         participant.ready = true;
         participant.expires = Date.now() + LEASE_MS;
         recordPlayback(room, participant, report, Date.now());
@@ -143,8 +195,16 @@ export class Room {
           }
           return json({ ok: true });
         }
+        // Renegotiation runs in this room's queue alongside HTTPS activation
+        // and segment uploads. Do not give it a fresh nine-second deadline.
+        let signal;
+        if (participant.fastStart) {
+          const left = participant.playbackHealth.startedAt + FAST_ANSWER_MS - Date.now();
+          if (left <= 0) throw failure(503, "MEDIA_UNAVAILABLE", "实时线路协商超时，请使用兼容线路。");
+          signal = AbortSignal.timeout(left);
+        }
         try {
-          await answer(this.env, participant.sessionId, description, participant.tracks);
+          await answer(this.env, participant.sessionId, description, participant.tracks, signal);
         } catch (error) {
           if (participant.supportsFallback) throw error;
           removeViewer(room, participant);
@@ -199,7 +259,7 @@ export class Room {
     }
   }
 
-  async join(room, password, client, canFallback, receivedAt) {
+  async join(room, password, client, canFallback, receivedAt, fastStart) {
     if (!room.publisher.ready) throw gone();
     await this.checkPassword(room, password, client);
     // Until the SFU confirms a detached track is closed, it still occupies
@@ -211,12 +271,18 @@ export class Room {
     const token = crypto.randomUUID();
     const viewer = {
       key: await digest(token), tracks: null, supportsFallback: canFallback,
-      playbackHealth: startPlaybackHealth(Date.now()),
+      playbackHealth: startPlaybackHealth(receivedAt),
       expires: Date.now() + LEASE_MS, ready: false,
     };
+    if (fastStart) {
+      viewer.fastStart = true;
+      viewer.warmUntil = Date.now() + PREWARM_MS;
+      room.viewers.push(viewer);
+      await this.save(room);
+    }
     // The caller needs the seat token even if both SFU operations stall. One
     // deadline includes queue time, session allocation and track subscription.
-    const remaining = Math.max(0, receivedAt + 6500 - Date.now());
+    const remaining = Math.max(0, receivedAt + (fastStart ? FAST_RTC_MS : 6500) - Date.now());
     const signal = canFallback ? AbortSignal.timeout(remaining) : undefined;
     if (!canFallback || remaining > 0) {
       try {
@@ -225,8 +291,8 @@ export class Room {
         if (!canFallback) throw error;
       }
     }
-    room.viewers.push(viewer);
-    await this.save(room);
+    if (!fastStart) room.viewers.push(viewer);
+    if (!fastStart || viewer.sessionId) await this.save(room);
     let sessionDescription = null;
     if (viewer.sessionId) {
       try {
@@ -247,10 +313,12 @@ export class Room {
       throw gone();
     }
     room.directorySync = Date.now();
-    await this.flush(room, { deferCleanup: canFallback });
+    if (fastStart) await this.save(room);
+    else await this.flush(room, { deferCleanup: canFallback });
     return json({
       token, diagnosticId: viewer.playbackHealth.seatId, sessionDescription, iceServers: directIceServers,
       ...(room.fallbackMime && { fallbackMime: room.fallbackMime }),
+      ...(fastStart && { fastStart: true }),
     });
   }
 
@@ -294,20 +362,26 @@ export class Room {
     if (!room.publisher && !room.cleanup.length && room.directorySync === null) {
       await Promise.all([this.storage.delete("room"), this.storage.deleteAlarm()]);
       emitPlaybackLogs(room);
+      this.demandWaiter?.update(room);
       return;
     }
     const deadlines = room.viewers.map(viewer => viewer.expires);
     for (const viewer of room.viewers) {
+      if (viewer.warmUntil > Date.now()) deadlines.push(viewer.warmUntil);
+      else delete viewer.warmUntil;
       if (viewer.playbackHealth?.deadline != null) deadlines.push(viewer.playbackHealth.deadline);
     }
     if (room.publisher) deadlines.push(room.publisher.expires);
     if (room.directorySync !== null) deadlines.push(room.directorySync);
     deadlines.push(...room.cleanup.map(item => item.nextTry));
+    const now = Date.now();
+    const nextAlarm = Math.min(...deadlines.map(due => due > now ? due : now + 1000));
     await Promise.all([
       this.storage.put("room", room),
-      this.storage.setAlarm(Math.max(Date.now() + 1000, Math.min(...deadlines))),
+      this.storage.setAlarm(nextAlarm),
     ]);
     emitPlaybackLogs(room);
+    this.demandWaiter?.update(room);
   }
 
   async flush(room, { deferCleanup = false } = {}) {

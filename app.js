@@ -1,10 +1,20 @@
 import { ACCESS_CODE_PATTERN, isAccessCode } from "./src/access-code.js";
 import { captureScreen, listRooms, publishScreen, watchRoom } from "./src/client/media.js";
 import { playSegments } from "./src/client/http-media.js";
+import { prepareReceiverRoute } from "./src/client/receiver-route.js";
 
 const app = document.getElementById("active-view");
 const landing = document.getElementById("home-view");
 let currentView;
+let routeProbe;
+
+function warmReceiverRoute() {
+  if (!routeProbe || routeProbe.expired) {
+    routeProbe?.stop();
+    routeProbe = prepareReceiverRoute();
+  }
+  return routeProbe;
+}
 
 function icon(name) {
   return `<svg class="icon" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
@@ -187,6 +197,7 @@ function broadcasting(room, signal) {
 }
 
 function receiver(message = "") {
+  warmReceiverRoute();
   const signal = startView();
   workspace("接收投屏", "选择发送者提供的通道，然后输入观看口令。", `
     <div class="notice" id="feedback" role="status" hidden></div>
@@ -260,7 +271,8 @@ function renderRooms(list, channels) {
   }
 }
 
-function joinForm(room, { error, codeToRetry } = {}) {
+function joinForm(room, { error, codeToRetry, startedAt } = {}) {
+  warmReceiverRoute();
   const signal = startView();
   workspace("加入通道", "输入发送端提供的观看口令。", `
     <form class="panel join-panel" method="post" novalidate><h2 id="join-name" dir="auto"></h2>
@@ -523,6 +535,7 @@ function joinForm(room, { error, codeToRetry } = {}) {
 
   async function reconnect(released) {
     // Keeping the player mounted preserves a fullscreen grant across SFU sessions.
+    if (frameShown) startedAt = performance.now();
     resetPlayer();
     progress("releasing", "正在结束上一次媒体连接…");
     if (!await released || signal.aborted) return false;
@@ -569,6 +582,7 @@ function joinForm(room, { error, codeToRetry } = {}) {
   }
 
   async function connect(code) {
+    startedAt ??= performance.now();
     attemptedCode = code;
     field.value = "";
     form.hidden = true;
@@ -577,7 +591,8 @@ function joinForm(room, { error, codeToRetry } = {}) {
     progress("joining", "正在加入通道…");
     try {
       session = await watchRoom(room.id, code, {
-        signal, lastAttempt: autoRetried, onAuthorized: receiveReporters, onStream: attachStream, onFallback: attachFallback,
+        signal, startedAt, routeProbe: warmReceiverRoute(), lastAttempt: autoRetried,
+        onAuthorized: receiveReporters, onStream: attachStream, onFallback: attachFallback,
         onProgress: progress, onEnd: sessionEnded,
       });
       if (signal.aborted || failed) { session.stop(); return; }
@@ -673,12 +688,13 @@ function joinForm(room, { error, codeToRetry } = {}) {
     startVideo();
   };
   retry.onclick = async () => {
+    const retryStartedAt = performance.now();
     retry.disabled = true;
     status.textContent = "正在重新连接…";
     // A playback error can offer a retry while watchRoom is still negotiating.
     const stop = session?.stop ?? reports?.stop;
     await stop?.();
-    if (!signal.aborted) joinForm(room, { codeToRetry: attemptedCode });
+    if (!signal.aborted) joinForm(room, { codeToRetry: attemptedCode, startedAt: retryStartedAt });
   };
   field.oninput = () => {
     field.removeAttribute("aria-invalid");
@@ -712,9 +728,13 @@ function joinForm(room, { error, codeToRetry } = {}) {
 
 function navigate() {
   switch (location.hash) {
-    case "#send": sender(); break;
+    case "#send":
+      routeProbe?.stop();
+      routeProbe = undefined;
+      sender();
+      break;
     case "#receive": receiver(); break;
-    default: home();
+    default: warmReceiverRoute(); home();
   }
 }
 
@@ -724,7 +744,9 @@ window.addEventListener("hashchange", () => {
   view.querySelector("h1").focus({ preventScroll: true });
   window.scrollTo(0, 0);
 });
-window.addEventListener("pagehide", () => currentView?.abort());
+window.addEventListener("pagehide", () => { routeProbe?.stop(); currentView?.abort(); });
+window.addEventListener("offline", () => routeProbe?.stop());
+window.addEventListener("online", () => { if (location.hash !== "#send") warmReceiverRoute(); });
 window.addEventListener("pageshow", event => { if (event.persisted) navigate(); });
 navigate();
 document.documentElement.dataset.appReady = "true";

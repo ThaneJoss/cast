@@ -141,9 +141,9 @@ function trackResult(result, requested, expectedType) {
   return { tracks: allocated, sessionDescription: { type: expectedType, sdp: sessionDescription.sdp } };
 }
 
-export async function answer(env, sessionId, description, expectedTracks) {
+export async function answer(env, sessionId, description, expectedTracks, signal) {
   const { sessionDescription } = readDescription(description, "answer", expectedTracks);
-  await call(env, "PUT", `${encodeURIComponent(sessionId)}/renegotiate`, { sessionDescription });
+  await call(env, "PUT", `${encodeURIComponent(sessionId)}/renegotiate`, { sessionDescription }, { signal });
 }
 
 export async function closeTracks(env, sessionId, tracks) {

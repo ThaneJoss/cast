@@ -31,9 +31,9 @@ npm run build
 ## 架构与发布
 
 - `public/index.html` 直接提供首页和角色入口。Vite 将接收端打包为兼容 Chromium 75 的脚本。常规投屏由发送端上传一路 WebRTC 音视频，再由 SFU 转发。
-- `src/server/` 校验口令和会话权限、代办 SFU 信令。每个通道有独立的 Room Durable Object，Directory 维护在线目录。有接收端需要网页线路时，发送端才会把同一份共享内容编码成独立的短 WebM 片段。Room 在内存中保留最近数秒的片段，供已获准使用该线路的接收端读取，最后一位离开该线路时清空。片段不落盘，也不提供回放。
+- `src/server/` 校验口令和会话权限、代办 SFU 信令。每个通道有独立的 Room Durable Object，Directory 维护在线目录。接收端通过口令验证后，Room 通知发送端在尝试 SFU 的同时准备短 WebM 片段。主线路确认出画、观众退出或预热到期都会释放该席位的预热需求。片段仅在 Room 内存保留数秒，只有已授权并切换到网页线路的席位可以读取。
 - `SFU_APP_ID` 和 `SFU_APP_SECRET` 用于 SFU。已有部署应保留 `TURN_KEY_ID` 和 `TURN_KEY_SECRET` 两个 Worker secrets，供服务端撤销升级前签发的中继凭据。
-- 在 Workers Logs 中筛选 `message = viewer_experience`，按失败页上的排查编号 `seatId` 查看首帧耗时、线路、连接和解码状态。服务端从接收端获准加入起计时，15 秒仍未收到首帧确认时记录 `severity = critical`、`reason = first_frame_unconfirmed`。等待用户点击播放时暂停计时。客户端确认最终失败也会留下 `critical`，画面恢复后记录 `stage = recovered`。`decoder-stalled` 和 `decoder-resumed` 用来定位已有缓冲时的解码停顿与恢复。排查编号独立生成，日志不含口令、令牌、媒体内容或 SDP。
+- 在 Workers Logs 中筛选 `message = viewer_experience`，按失败页上的排查编号 `seatId` 查看首帧耗时、线路和解码状态。接收端从点击观看起计时，5 秒仍未显示首帧就上报；服务端也会从收到加入请求起独立计时。两端共用同一席位的严重日志标记。等待用户确认播放会记录手势状态，切线路和点播放都延续首次观看计时。查询 `severity = critical` 查看超时或最终故障，`stage = recovered` 表示随后确认出画。`decoder-stalled` 和 `decoder-resumed` 分别记录已缓冲画面的解码停顿与恢复。日志不含口令、令牌、媒体内容或 SDP。
 - `wrangler.jsonc` 定义生产 Worker `cast`、正式域名和运行时绑定。`exports` 沿用两个已有 SQLite 类 `Room`、`Directory`，分别对应 `ROOMS` 和 `DIRECTORY`。[Durable Object 类声明](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/)
 - 功能分支通过中文 PR 合入 `main`。GitHub Actions 运行 `npm test` 和 `npm run build`。合入 `main` 后，Cloudflare Workers Builds 自动发布到生产环境。[GitHub CI](https://github.com/ThaneJoss/github-ci)
 
@@ -48,7 +48,7 @@ python tests/browser-smoke.py https://cast.thanejoss.com
 
 也可在 GitHub Actions 中手动运行「线上投屏验收」。此工作流在 Windows 和 Linux 的 Chrome 上共享测试动画，另用固定版本的 Chromium 75 打开生产首页及两种角色入口，验证接收端能加载在线通道。
 
-WebRTC 使用公开 STUN 服务发现连接地址。新发送端支持录制 WebM、接收端支持相应的 Media Source Extensions 编解码格式时，媒体连接失败或获准加入后约 8 秒仍未出画，会自动切换到网页线路。接收端沿用原来的观看席位和全屏播放器。网页线路的常规采样上限为 1280×720、12 帧/秒，有数秒缓冲，仍受原口令及五席限制。由旧版页面开启的通道沿用 WebRTC 断线重连流程。观看凭据仅用于本通道。
+首页和接收页加载时会先请求本站的 ICE 配置并探测本地 WebRTC 能否收集连接地址。接收端可在加入时复用配置相同的已预热连接；实际媒体线路由通过口令验证后的协商和画面确认。点击「全屏观看」后满 3 秒还没有显示首帧，就在原席位启动 HTTPS 回退。明确发现媒体线路不可用时会提前切换。网页线路需要发送端支持 WebM 录制、接收端支持相应的 Media Source Extensions 编解码格式，常规采样上限为 1280×720、12 帧/秒。旧版发送端开启的通道继续通过 SFU 播放。
 
 ### 在 PR 显示 Cloudflare 构建状态
 

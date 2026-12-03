@@ -1,15 +1,16 @@
 import { badRequest } from "./http.js";
+import { FIRST_FRAME_DEADLINE_MS } from "../startup-timing.js";
 
 // Only finite browser states reach observability. SDP, device identifiers,
 // candidate addresses and arbitrary client text have no representation here.
 const unavailableReasons = ["fallback_setup_failed", "rtc_exhausted"];
 const values = {
   event: ["transport", "first-frame", "no-frame", "needs-play", "fullscreen", "failure", "path-switch", "play-requested", "unavailable",
-    "decoder-stalled", "decoder-resumed"],
+    "decoder-stalled", "decoder-resumed", "startup-timeout"],
   step: ["configure", "offer", "answer", "connect", "play"],
   path: ["webrtc", "https"],
   reason: ["ice_failed", "disconnected", "no_candidates", "first_frame_timeout", "sfu_unavailable",
-    "startup_timeout", "stalled", "decode", "network", "transport", "no_frame", "switch", "download", "unsupported", ...unavailableReasons],
+    "startup_timeout", "needs_play", "stalled", "decode", "network", "transport", "no_frame", "switch", "download", "unsupported", ...unavailableReasons],
   ice: ["new", "checking", "connected", "completed", "disconnected", "failed", "closed"],
   connection: ["new", "connecting", "connected", "disconnected", "failed", "closed"],
   candidate: ["host", "srflx", "prflx", "relay"],
@@ -23,6 +24,11 @@ export function playbackReport(input) {
   if (input.event === "path-switch" && input.path !== "https") throw badRequest();
   if (input.event === "decoder-stalled" && (input.path !== "https" || input.reason !== "stalled")) throw badRequest();
   if (input.event === "decoder-resumed" && (input.path !== "https" || input.reason !== undefined)) throw badRequest();
+  if (input.event === "startup-timeout") {
+    if (!values.path.includes(input.path) || ![undefined, "needs_play", "first_frame_timeout"].includes(input.reason)) throw badRequest();
+  } else if (input.reason === "needs_play") {
+    throw badRequest();
+  }
   if (input.event === "unavailable") {
     if (input.path !== "webrtc" || !unavailableReasons.includes(input.reason)) throw badRequest();
   } else if (unavailableReasons.includes(input.reason)) {
@@ -36,22 +42,22 @@ export function playbackReport(input) {
   return report;
 }
 
-const FIRST_FRAME_MS = 15_000;
 const timeoutReasons = ["stalled", "startup_timeout", "first_frame_timeout", "no_frame"];
 const terminalReasons = ["download", "decode", "network", "unsupported", ...timeoutReasons];
 // Request-local records stay outside the persisted room. Emit them only after
 // storage has committed their deduplication markers.
 const pendingLogs = new WeakMap();
 
-export function startPlaybackHealth(now) {
-  return { seatId: crypto.randomUUID(), authorizedAt: now, deadline: now + FIRST_FRAME_MS,
+export function startPlaybackHealth(startedAt) {
+  return { seatId: crypto.randomUUID(), startedAt, authorizedAt: Date.now(), deadline: startedAt + FIRST_FRAME_DEADLINE_MS,
     path: "webrtc", step: "configure", seen: [], waitingForPlay: false, hadProblem: false };
 }
 
 function queue(room, health, now, severity, stage, details = {}) {
   const logs = pendingLogs.get(room) ?? [];
   logs.push({ message: "viewer_experience", severity, stage, seatId: health.seatId,
-    authorizedAt: health.authorizedAt, elapsedMs: health.authorizedAt === null ? null : Math.max(0, now - health.authorizedAt),
+    startedAt: health.startedAt, authorizedAt: health.authorizedAt,
+    elapsedMs: health.startedAt === null ? null : Math.max(0, now - health.startedAt),
     path: health.path, step: health.step, ...details });
   pendingLogs.set(room, logs);
 }
@@ -66,10 +72,46 @@ export function emitPlaybackLogs(room) {
   }
 }
 
-export function checkPlayback(room, now, viewers = room.viewers) {
+function hadFirstFrame(health) {
+  return health.seen.includes("webrtc:first-frame") || health.seen.includes("https:first-frame");
+}
+
+function startupTimeout(room, health, now, source, report) {
+  if (health.seen.includes("watchdog") || health.seen.includes("unavailable") ||
+      health.seen.includes("https:failure:final")) return false;
+  health.seen.push("watchdog");
+  health.deadline = null;
+  const alreadyRecovered = hadFirstFrame(health);
+  if (!alreadyRecovered) health.hadProblem = true;
+  const details = { source, reason: "first_frame_unconfirmed", thresholdMs: FIRST_FRAME_DEADLINE_MS };
+  if (health.waitingForPlay || report?.reason === "needs_play") details.waitingForPlay = true;
+  if (report) {
+    details.reportedPath = report.path;
+    if (report.step) details.reportedStep = report.step;
+  }
+  // The click precedes the request at the server. Its delayed diagnostic can
+  // describe a real timeout even if the server already confirmed a later frame.
+  if (alreadyRecovered) {
+    details.alreadyRecovered = true;
+    if (health.firstFrameAt != null) details.firstFrameAt = health.firstFrameAt;
+  }
+  queue(room, health, now, "critical", "watchdog", details);
+  return true;
+}
+
+export function checkPlayback(room, now, viewers = room.viewers, timeoutReport) {
   let changed = false;
   for (const { playbackHealth: health } of viewers) {
     if (!health) continue;
+    if (health.startedAt === undefined) {
+      // The previous schema started at admission and could suspend its 15s
+      // alarm for autoplay. Recompute only open seats with a known timestamp.
+      changed = true;
+      health.startedAt = health.authorizedAt;
+      const finished = hadFirstFrame(health) || health.seen.includes("watchdog") ||
+        health.seen.includes("unavailable") || health.seen.includes("https:failure:final");
+      health.deadline = finished || health.startedAt === null ? null : health.startedAt + FIRST_FRAME_DEADLINE_MS;
+    }
     if (!health.seen.includes("authorized") && health.authorizedAt !== null) {
       changed = true;
       health.seen.push("authorized");
@@ -78,11 +120,7 @@ export function checkPlayback(room, now, viewers = room.viewers) {
     if (health.deadline !== null && health.deadline <= now) {
       changed = true;
       health.deadline = null;
-      if (!health.seen.includes("watchdog")) {
-        health.seen.push("watchdog");
-        health.hadProblem = true;
-        queue(room, health, now, "critical", "watchdog", { reason: "first_frame_unconfirmed" });
-      }
+      startupTimeout(room, health, now, "server", timeoutReport);
     }
   }
   return changed;
@@ -93,13 +131,17 @@ export function recordPlayback(room, viewer, report, now) {
   // Older active seats lack an admission timestamp. Keep their existing event
   // history without starting a fictitious deadline or fabricating a duration.
   if (!viewer.playbackHealth) {
-    viewer.playbackHealth = { ...startPlaybackHealth(now), authorizedAt: null, deadline: null,
+    viewer.playbackHealth = { ...startPlaybackHealth(now), startedAt: null, authorizedAt: null, deadline: null,
       seen: (viewer.playbackEvents ?? []).map(event => "webrtc:" + event) };
   }
   const health = viewer.playbackHealth;
   const { event, path = "webrtc", step, reason, ...facts } = report;
-  // The alarm may be delayed until a viewer request wakes this object. An
-  // autoplay prompt suspends the clock; a late first frame confirms recovery.
+  // If a prompt arrives just as the alarm falls due, save the prompt before
+  // checking the deadline so the timeout includes the missing user gesture.
+  if (event === "startup-timeout") {
+    const checked = checkPlayback(room, now, [viewer], report);
+    return startupTimeout(room, health, now, "client", report) || checked;
+  }
   const checked = event !== "needs-play" && checkPlayback(room, now, [viewer]);
   if (event === "decoder-resumed" && !health.seen.includes("https:decoder-stalled")) return checked;
   if (event === "unavailable") {
@@ -139,10 +181,6 @@ export function recordPlayback(room, viewer, report, now) {
   const changedPath = health.path !== path;
   if (changedPath) {
     health.path = path;
-    if (health.authorizedAt !== null && !health.seen.includes("watchdog") &&
-        (health.seen.includes("webrtc:first-frame") || health.waitingForPlay)) {
-      health.deadline = now + FIRST_FRAME_MS;
-    }
     health.waitingForPlay = false;
   }
   if (step) health.step = step;
@@ -154,6 +192,7 @@ export function recordPlayback(room, viewer, report, now) {
       severity = "warning";
       break;
     case "first-frame":
+      health.firstFrameAt ??= now;
       health.awaitingRecovery = false;
       health.deadline = null;
       health.waitingForPlay = false;
@@ -161,13 +200,8 @@ export function recordPlayback(room, viewer, report, now) {
       break;
     case "needs-play":
       health.waitingForPlay = true;
-      health.deadline = null;
       break;
     case "play-requested":
-      if (health.waitingForPlay && health.authorizedAt !== null && !health.seen.includes("watchdog") &&
-          !health.seen.includes(path + ":first-frame")) {
-        health.deadline = now + FIRST_FRAME_MS;
-      }
       health.waitingForPlay = false;
       break;
     case "no-frame":

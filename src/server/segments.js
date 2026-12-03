@@ -16,7 +16,7 @@ export function fallbackFormat(value, tracks) {
 
 export function fallbackDemand(room, now = Date.now()) {
   return Boolean(room.fallbackMime && room.publisher?.ready && room.publisher.expires > now &&
-    room.viewers.some(viewer => viewer.fallback && viewer.expires > now));
+    room.viewers.some(viewer => (viewer.fallback || viewer.warmUntil > now) && viewer.expires > now));
 }
 
 // Each MediaRecorder recording has its own EBML header, track initialization

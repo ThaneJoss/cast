@@ -1,9 +1,11 @@
 import { canPlaySegments, publishSegments, recordingMime, segmentMimes } from "./http-media.js";
+import { FALLBACK_AFTER_MS, FIRST_FRAME_DEADLINE_MS } from "../startup-timing.js";
 
 const apiRoot = "/api/channels";
 const abortError = () => new DOMException("操作已取消", "AbortError");
+const startupByView = new WeakMap();
 
-async function request(path, { body, token, signal, keepalive = false } = {}) {
+async function request(path, { body, token, signal, keepalive = false, timeoutMs = 15_000 } = {}) {
   if (signal?.aborted) throw signal.reason ?? abortError();
   // Android WebView 75 supports AbortController but lacks AbortSignal.any and timeout.
   const controller = new AbortController();
@@ -13,7 +15,7 @@ async function request(path, { body, token, signal, keepalive = false } = {}) {
   const timeout = setTimeout(() => {
     timedOut = true;
     cancel();
-  }, 15_000);
+  }, timeoutMs);
   let response;
   let data;
   try {
@@ -109,7 +111,8 @@ export async function publishScreen(stream, options = {}) {
     await pc.setRemoteDescription(room.sessionDescription);
     await session.waitForConnection();
     const updateDemand = state => {
-      if (!mime || session.signal.aborted) return;
+      if (!mime || session.signal.aborted || typeof state.fallbackDemand !== "boolean") return;
+      session.fallbackDemand = state.fallbackDemand;
       if (state.fallbackDemand === true && !session.stopRecording) {
         try {
           session.stopRecording = publishSegments(stream, mime, {
@@ -125,7 +128,10 @@ export async function publishScreen(stream, options = {}) {
     };
     const ready = await session.call("ready", {});
     updateDemand(ready);
-    session.startHeartbeats(mime && typeof ready.fallbackDemand === "boolean" ? 4_000 : 8_000, updateDemand);
+    if (mime && ready.demandWatch === true) session.watchDemand(updateDemand);
+    session.startHeartbeats(mime && typeof ready.fallbackDemand === "boolean" ? 4_000 : 8_000, state => {
+      if (!session.watchingDemand) updateDemand(state);
+    });
     session.active = true;
     return { id: room.id, name: room.name, password: room.password, stop: session.stop };
   } catch (error) {
@@ -134,6 +140,8 @@ export async function publishScreen(stream, options = {}) {
 }
 
 export async function watchRoom(id, password, options = {}) {
+  const now = performance.now();
+  const startedAt = Number.isFinite(options.startedAt) ? Math.min(options.startedAt, now) : now;
   const hasRTC = typeof MediaStream === "function" && typeof RTCPeerConnection === "function";
   const supportsFallback = typeof options.onFallback === "function" && segmentMimes.some(canPlaySegments);
   const unsupported = () => new Error("当前浏览器不支持实时视频，请使用支持 WebRTC 的浏览器打开。");
@@ -141,18 +149,24 @@ export async function watchRoom(id, password, options = {}) {
   const stream = hasRTC ? new MediaStream() : null;
   const session = new MediaSession(stream, options);
   try {
+    session.startViewerClock(startedAt, options);
     options.onProgress?.("authorizing", "正在验证观看口令…");
     const subscription = await session.allocate(`${apiRoot}/${encodeURIComponent(id)}/join`, {
-      password, supportsFallback: supportsFallback || undefined,
+      password, supportsFallback: supportsFallback || undefined, fastStart: supportsFallback || undefined,
     }, id);
     session.playbackStep = "configure";
+    session.checkStartupDeadline();
     let decoderStallDelivery;
     const reporters = {
       stop: session.stop,
       reportFirstFrame(path = session.path) {
-        if (path !== session.path || path === "switching") return;
+        if (session.signal.aborted || path !== session.path || path === "switching") return;
+        // A backgrounded tab may run this callback before its overdue timer.
+        session.checkStartupDeadline();
+        session.startup.shown = true;
         session.renderedFrame = true;
         clearTimeout(session.frameTimer);
+        clearTimeout(session.startupTimer);
         session.report("first-frame", path);
       },
       reportNoFrame: () => session.report("no-frame"),
@@ -160,14 +174,12 @@ export async function watchRoom(id, password, options = {}) {
       reportNeedsPlay(path = session.path) {
         if (path !== session.path || path === "switching" || session.needsPlay) return;
         session.needsPlay = true;
-        clearTimeout(session.frameTimer);
         session.report("needs-play", path);
       },
       reportPlayRequested(path = session.path) {
         if (path !== session.path || !session.needsPlay) return;
         session.needsPlay = false;
         session.report("play-requested", path);
-        session.armFrameTimer();
       },
       reportFallbackFailure(reason) {
         const reasons = { startup_timeout: "stalled", stalled: "stalled", decode: "decode", network: "download" };
@@ -195,14 +207,23 @@ export async function watchRoom(id, password, options = {}) {
     }
     options.onAuthorized?.(reporters);
     session.checkOpen();
-    if ((!hasRTC || !subscription.sessionDescription) && session.startFallback) {
-      session.startFallback(hasRTC ? "sfu_unavailable" : "unsupported");
+    const probe = options.routeProbe?.status(subscription.iceServers);
+    if (session.startFallback && (!hasRTC || !subscription.sessionDescription || probe === "unsupported" || probe === "no-candidates")) {
+      const reason = !hasRTC || probe === "unsupported" ? "unsupported" :
+        probe === "no-candidates" ? "no_candidates" : "sfu_unavailable";
+      session.startFallback(reason);
       await unlessAborted(session.fallbackReady, session.signal);
     } else {
       if (!hasRTC) throw unsupported();
       if (!subscription.sessionDescription) throw new Error("实时视频连接不可用，当前设备无法播放此通道的备用视频格式。");
-      session.armFrameTimer();
-      const negotiate = negotiateViewer(session, subscription, options).catch(error => {
+      session.recoverStartup = () => {
+        if (session.recoveryAttempted || session.startup.shown || session.signal.aborted || session.path !== "webrtc") return;
+        session.recoveryAttempted = true;
+        if (session.startFallback) session.startFallback("first_frame_timeout");
+        else options.onProgress?.("recovering", "此通道只有实时线路，正在尝试恢复连接。");
+      };
+      if (session.frameDue || performance.now() - startedAt >= FALLBACK_AFTER_MS) session.recoverStartup();
+      const negotiate = (session.path === "webrtc" ? negotiateViewer(session, subscription, options) : session.fallbackReady).catch(error => {
         session.checkOpen();
         if (session.path !== "webrtc") return session.fallbackReady;
         if (session.startFallback && error.name !== "AbortError" && ![401, 403, 404, 410, 429].includes(error.status)) {
@@ -232,7 +253,7 @@ export async function watchRoom(id, password, options = {}) {
 
 async function negotiateViewer(session, subscription, options) {
   options.onProgress?.("negotiating", "正在协商音视频连接…");
-  const pc = await session.createConnection(subscription.iceServers);
+  const pc = await session.createConnection(subscription.iceServers, options.routeProbe);
   session.checkRTC();
   session.listen(pc, "track", ({ track }) => {
     if (session.path !== "webrtc" || session.signal.aborted) return;
@@ -344,10 +365,32 @@ class MediaSession {
     if (this.rtc.signal.aborted) throw abortError();
   }
 
-  armFrameTimer() {
-    clearTimeout(this.frameTimer);
-    if (this.startFallback && this.path === "webrtc" && !this.renderedFrame && !this.needsPlay) {
-      this.frameTimer = setTimeout(() => this.startFallback("first_frame_timeout"), 8_000);
+  startViewerClock(startedAt, { signal, onProgress }) {
+    // An automatic SFU retry in the same view is still the original click.
+    const previous = signal && startupByView.get(signal);
+    this.startup = previous?.startedAt === startedAt ? previous : { startedAt, shown: false };
+    if (signal) startupByView.set(signal, this.startup);
+    if (this.signal.aborted || this.startup.shown) return;
+    const elapsed = performance.now() - startedAt;
+    this.frameTimer = setTimeout(() => {
+      this.frameDue = true;
+      if (this.recoverStartup) this.recoverStartup();
+      else if (!this.token) onProgress?.("authorizing", "正在验证口令，验证通过后会尝试可用的播放线路。");
+    }, Math.max(0, FALLBACK_AFTER_MS - elapsed));
+    this.startupTimer = setTimeout(() => this.checkStartupDeadline(true), Math.max(0, FIRST_FRAME_DEADLINE_MS - elapsed));
+  }
+
+  checkStartupDeadline(timerFired = false) {
+    const startup = this.startup;
+    if (startup.shown || startup.reported || this.signal.aborted) return;
+    if (!startup.deadline && (timerFired || performance.now() - startup.startedAt >= FIRST_FRAME_DEADLINE_MS)) {
+      startup.deadline = { path: this.path === "https" ? "https" : "webrtc", step: this.playbackStep || "configure",
+        reason: this.needsPlay ? "needs_play" : "first_frame_timeout" };
+    }
+    if (startup.deadline && this.token && this.playbackStep) {
+      const { path, step, reason } = startup.deadline;
+      startup.reported = true;
+      startup.delivery = this.report("startup-timeout", path, reason, step);
     }
   }
 
@@ -397,13 +440,13 @@ class MediaSession {
     else this.close(this.transportError(message, reason));
   }
 
-  async createConnection(iceServers) {
+  async createConnection(iceServers, routeProbe) {
     if (!Array.isArray(iceServers)) {
       ({ iceServers } = await request("/api/ice", { signal: this.rtc.signal }));
     }
     this.checkRTC();
     this.hasRelay = iceServers.some(server => [].concat(server.urls || []).some(url => /^turns?:/i.test(url)));
-    this.pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
+    this.pc = routeProbe?.take(iceServers) ?? new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
     const changed = event => {
       if (this.rtc.signal.aborted) return;
       const states = [this.pc.connectionState, this.pc.iceConnectionState, event.target?.state];
@@ -516,6 +559,30 @@ class MediaSession {
     return request(`${this.channelPath}/${operation}`, { token: this.token, body, signal });
   }
 
+  watchDemand(updateDemand) {
+    const poll = async () => {
+      let delay = 0;
+      const known = this.fallbackDemand === true;
+      try {
+        const state = await request(`${this.channelPath}/demand`, {
+          body: { known }, token: this.token, signal: this.signal, timeoutMs: 25_000,
+        });
+        if (typeof state.fallbackDemand !== "boolean") throw new Error("Invalid demand response");
+        this.watchingDemand = true;
+        updateDemand(state);
+        if (known === state.fallbackDemand) delay = 200;
+      } catch (error) {
+        // Ordinary lease heartbeats still carry demand during a watch outage.
+        this.watchingDemand = false;
+        if ([401, 403, 404, 405, 410].includes(error.status)) return;
+        delay = 1_000;
+      }
+      if (!this.signal.aborted) this.demandTimer = setTimeout(poll, delay);
+    };
+    this.watchingDemand = true;
+    poll();
+  }
+
   startHeartbeats(interval = 8_000, onHeartbeat) {
     this.checkOpen();
     if (this.heartbeatTimer) return;
@@ -545,21 +612,24 @@ class MediaSession {
     this.heartbeatTimer = setTimeout(refresh, interval);
   }
 
-  report(event, path = this.path, reason) {
+  report(event, path = this.path, reason, step = this.playbackStep) {
     if (!this.playbackStep || !this.token || this.signal.aborted || path === "switching") return;
     if (!this.reported) this.reported = new Set();
     const key = path + "/" + event;
     if (this.reported.has(key) && event !== "needs-play" && event !== "play-requested") return;
     this.reported.add(key);
-    const body = { event, path, step: this.playbackStep, reason };
+    const body = { event, path, step, reason };
     const ice = this.pc?.iceConnectionState;
     const connection = this.pc?.connectionState;
     if (path === "webrtc" && ["new", "checking", "connected", "completed", "failed", "disconnected", "closed"].includes(ice)) body.ice = ice;
     if (path === "webrtc" && ["new", "connecting", "connected", "disconnected", "failed", "closed"].includes(connection)) body.connection = connection;
-    const delivery = playbackFacts(path === "webrtc" && event !== "unavailable" ? this.pc : null).catch(() => ({})).then(facts =>
+    const stats = path === "webrtc" && event !== "unavailable" && event !== "startup-timeout";
+    const facts = playbackFacts(stats ? this.pc : null).catch(() => ({}));
+    const prior = event === "first-frame" && this.startup?.delivery;
+    const delivery = Promise.all([facts, prior ? bounded(prior, 600) : undefined]).then(([facts]) =>
       request(`${this.channelPath}/playback`, { token: this.token, body: { ...body, ...facts }, keepalive: true })
     ).catch(() => {});
-    if (event === "failure" || event === "unavailable") {
+    if (event === "failure" || event === "unavailable" || event === "startup-timeout") {
       this.failureDelivery = this.failureDelivery ? Promise.all([this.failureDelivery, delivery]) : delivery;
     }
     return delivery;
@@ -605,6 +675,8 @@ class MediaSession {
     for (const removeListener of this.listeners) removeListener();
     this.listeners.length = 0;
     clearTimeout(this.heartbeatTimer);
+    clearTimeout(this.demandTimer);
+    clearTimeout(this.startupTimer);
     this.closeRTC();
     this.stopRecording?.();
     const released = this.release();
