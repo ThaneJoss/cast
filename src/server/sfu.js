@@ -24,7 +24,7 @@ function unavailable() {
   return failure(503, "MEDIA_UNAVAILABLE", "媒体服务暂时不可用。");
 }
 
-async function call(env, method, path, body, { allowExpiredSession = false, timeout = 9000 } = {}) {
+async function call(env, method, path, body, { allowExpiredSession = false, timeout = 9000, signal } = {}) {
   if (!env.SFU_APP_ID || !env.SFU_APP_SECRET) throw unavailable();
   const url = `${API}/apps/${encodeURIComponent(env.SFU_APP_ID)}/sessions/${path}`;
   const headers = { Authorization: `Bearer ${env.SFU_APP_SECRET}` };
@@ -38,7 +38,7 @@ async function call(env, method, path, body, { allowExpiredSession = false, time
       headers,
       body: JSON.stringify(body),
       redirect: "manual",
-      signal: AbortSignal.timeout(timeout),
+      signal: signal ?? AbortSignal.timeout(timeout),
     });
     data = await response.json();
   } catch {
@@ -96,8 +96,8 @@ function readDescription(description, type, expectedTracks) {
   return { tracks, sessionDescription: { type, sdp } };
 }
 
-export async function createSession(env) {
-  const result = await call(env, "POST", "new");
+export async function createSession(env, signal) {
+  const result = await call(env, "POST", "new", undefined, { signal });
   if (typeof result.sessionId !== "string" || !result.sessionId.length) throw mediaError();
   return result.sessionId;
 }
@@ -115,12 +115,12 @@ export async function publish(env, sessionId, publication) {
   return trackResult(result, tracks, "answer");
 }
 
-export async function subscribe(env, sessionId, publisherSessionId, sourceTracks) {
+export async function subscribe(env, sessionId, publisherSessionId, sourceTracks, signal) {
   const result = await call(env, "POST", `${encodeURIComponent(sessionId)}/tracks/new`, {
     tracks: sourceTracks.map(({ kind }) => ({
       location: "remote", sessionId: publisherSessionId, kind, trackName: TRACK_NAMES[kind],
     })),
-  });
+  }, { signal });
   return trackResult(result, sourceTracks, "offer");
 }
 

@@ -1,10 +1,11 @@
 """Exercise the built receiver with Python Playwright and a touch-capable Chromium.
 
     npm run build
-    python tests/viewer-ui.py
+    python -B tests/viewer-ui.py
 
-Set CHROME_BIN to override the system Chromium executable. The browser draws and
-plays a local canvas stream and uses its real fullscreen API for successful calls.
+Set CHROME_BIN to override the system Chromium executable. The browser draws a
+local canvas stream, records synthetic VP8/Opus segments and exercises its real
+media decoder and fullscreen API. All endpoints are served by local fixtures.
 """
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import shutil
 from time import monotonic
 
 from playwright.sync_api import expect, sync_playwright
+from https_viewer import DIAGNOSTIC_ID, check_https_cases
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "dist/client"
@@ -49,8 +51,9 @@ window.RTCPeerConnection = class extends EventTarget {
     async setRemoteDescription() {
         window.viewerPC = this;
         connectionCount++;
-        if (scenario.startsWith('ice-') && scenario !== 'ice-drops-playing' &&
-            (scenario !== 'ice-recovers' || connectionCount === 1)) {
+        if (scenario === 'https-cold' ||
+            (scenario.startsWith('ice-') && scenario !== 'ice-drops-playing' &&
+             (scenario !== 'ice-recovers' || connectionCount === 1))) {
             this.connectionState = 'connecting';
             this.iceConnectionState = 'checking';
             return;
@@ -75,7 +78,8 @@ window.RTCPeerConnection = class extends EventTarget {
 };"""
 
 
-def open_room(page, scenario, check_auth=False):
+def open_room(page, scenario, check_auth=False, webm=False):
+    origin = "https://cast.test" if webm else ORIGIN
     attempts = []
     reports = []
     errors = []
@@ -84,7 +88,7 @@ def open_room(page, scenario, check_auth=False):
     page.on("pageerror", lambda error: errors.append(str(error)))
 
     def respond(route):
-        path = route.request.url.removeprefix(ORIGIN)
+        path = route.request.url.removeprefix(origin)
         if path in ("/", "/startup.js", "/styles.css", "/favicon.svg", "/app.js"):
             route.fulfill(path=ASSETS / (path.lstrip("/") or "index.html"))
         elif path == "/api/channels" and route.request.method == "GET":
@@ -95,8 +99,13 @@ def open_room(page, scenario, check_auth=False):
             seat = f"fixture-{len(attempts)}"
             operations.append(("join", seat))
             if code == LEGACY_CODE:
-                route.fulfill(json={"sessionDescription": {"type": "offer", "sdp": "fixture"},
-                                    "iceServers": [], "token": seat})
+                subscription = {"sessionDescription": {"type": "offer", "sdp": "fixture"},
+                                "iceServers": [], "token": seat}
+                if webm:
+                    assert route.request.post_data_json.get("supportsFallback") is True
+                    subscription["fallbackMime"] = "video/webm;codecs=vp8,opus"
+                    subscription["diagnosticId"] = DIAGNOSTIC_ID
+                route.fulfill(json=subscription)
             else:
                 route.fulfill(status=403, json={"code": "BAD_PASSWORD", "error": "口令不正确。"})
         elif path in {f"/api/channels/legacy/{action}" for action in ("answer", "heartbeat", "leave", "playback")}:
@@ -115,7 +124,7 @@ def open_room(page, scenario, check_auth=False):
 
     page.add_init_script(f"const scenario = '{scenario}';\n" + LOCAL_MEDIA)
     page.route("**/*", respond)
-    page.goto(ORIGIN)
+    page.goto(origin)
     assert page.evaluate("matchMedia('(pointer: coarse)').matches && navigator.maxTouchPoints > 0")
     if check_auth:
         page.locator('a[href="#send"]').click()
@@ -360,6 +369,7 @@ if __name__ == "__main__":
                         check_failed_request(page, scenario)
                 finally:
                     page.close()
+            check_https_cases(browser, open_room, LEGACY_CODE)
         finally:
             browser.close()
-    print("Touch fullscreen, receiver authorization and bounded ICE reconnection passed.")
+    print("Touch fullscreen, receiver authorization, ICE reconnection and HTTPS media recovery passed.")

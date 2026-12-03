@@ -1,10 +1,11 @@
 import { isAccessCode } from "../access-code.js";
 import {
-  LEASE_MS, MAX_VIEWERS, digest, directoryStub, failure, json, publicError, rateLimited,
+  LEASE_MS, MAX_VIEWERS, badRequest, digest, directoryStub, failure, json, publicError, rateLimited,
 } from "./http.js";
 import { answer, closeTracks, createSession, publish, subscribe, validatePublication } from "./sfu.js";
 import { directIceServers, revokeViewerGrant } from "./turn.js";
-import { playbackReport } from "./playback.js";
+import { fallbackDemand, fallbackFormat, noDemand, readSegment, SegmentBuffer } from "./segments.js";
+import { checkPlayback, emitPlaybackLogs, playbackReport, recordPlayback, startPlaybackHealth } from "./playback.js";
 
 const gone = () => failure(404, "CHANNEL_GONE", "这个通道已结束，请返回列表。");
 const denied = () => failure(401, "INVALID_TOKEN", "连接已失效，请重新加入。");
@@ -16,6 +17,7 @@ export class Room {
     this.storage = ctx.storage;
     this.env = env;
     this.pending = Promise.resolve();
+    this.segments = new SegmentBuffer();
   }
 
   // Storage gates alone allow a second event through while an SFU request is
@@ -27,7 +29,44 @@ export class Room {
   }
 
   fetch(request) {
-    return this.run(() => this.handle(request)).catch(publicError);
+    if (new URL(request.url).pathname.endsWith("/segment")) return this.segment(request).catch(publicError);
+    const receivedAt = Date.now();
+    return this.run(() => this.handle(request, receivedAt)).catch(publicError);
+  }
+
+  async segment(request) {
+    const key = await bearerKey(request);
+    const writing = request.method === "POST";
+    const authorize = async () => {
+      const room = await this.storage.get("room");
+      const now = Date.now();
+      if (!room?.publisher?.ready || room.publisher.expires <= now) throw gone();
+      if (writing) {
+        if (room.publisher.key !== key) throw denied();
+        if (!fallbackDemand(room, now)) throw noDemand();
+      } else if (!room.viewers.some(v => v.key === key && v.fallback && v.expires > now)) {
+        throw denied();
+      }
+    };
+    if (!writing) return this.run(async () => {
+      await authorize();
+      return this.segments.read(new URL(request.url).searchParams.get("after"), key);
+    });
+    const upload = await this.run(async () => {
+      await authorize();
+      return this.segments.begin(request);
+    });
+    try {
+      // A slow publisher must not block viewer leave, heartbeats, or expiry.
+      const bytes = await readSegment(request, upload.signal);
+      return await this.run(async () => {
+        await authorize();
+        this.segments.finish(upload, bytes);
+        return json({ ok: true });
+      });
+    } finally {
+      this.segments.release(upload);
+    }
   }
 
   alarm() {
@@ -39,7 +78,7 @@ export class Room {
     });
   }
 
-  async handle(request) {
+  async handle(request, receivedAt) {
     const [, id, action] = new URL(request.url).pathname.split("/");
     const body = await request.json();
     let room = await this.storage.get("room");
@@ -48,13 +87,15 @@ export class Room {
       return this.create(id, body);
     }
     if (!room) throw gone();
-    if (expireLeases(room, Date.now())) await this.flush(room);
+    const fallbackJoin = action === "join" && body.supportsFallback === true && Boolean(room.fallbackMime);
+    if (expireLeases(room, Date.now())) {
+      if (fallbackJoin) await this.save(room);
+      else await this.flush(room);
+    }
     if (!room.publisher) throw gone();
-    if (action === "join") return this.join(room, body.password, request.headers.get("X-Client-Key"));
+    if (action === "join") return this.join(room, body.password, request.headers.get("X-Client-Key"), fallbackJoin, receivedAt);
 
-    const auth = /^Bearer ([a-f0-9-]{36})$/.exec(request.headers.get("Authorization") ?? "");
-    if (!auth) throw denied();
-    const key = await digest(auth[1]);
+    const key = await bearerKey(request);
     const isPublisher = room.publisher.key === key;
     const participant = isPublisher ? room.publisher : room.viewers.find(viewer => viewer.key === key);
     if (!participant) throw denied();
@@ -62,12 +103,7 @@ export class Room {
       case "playback": {
         if (isPublisher) throw denied();
         const report = playbackReport(body);
-        participant.playbackEvents ??= [];
-        if (!participant.playbackEvents.includes(report.event)) {
-          participant.playbackEvents.push(report.event);
-          await this.save(room);
-          console.info("viewer_playback", report);
-        }
+        if (recordPlayback(room, participant, report, Date.now())) await this.save(room);
         return json({ ok: true });
       }
       case "ready":
@@ -76,15 +112,29 @@ export class Room {
         participant.expires = Date.now() + LEASE_MS;
         room.directorySync = Date.now();
         await this.flush(room);
-        return json({ viewers: room.viewers.length });
+        return json({ viewers: room.viewers.length, fallbackDemand: fallbackDemand(room) });
       case "heartbeat":
         if (!participant.ready) throw failure(409, "NOT_READY", "请先完成媒体连接。");
         participant.expires = Date.now() + LEASE_MS;
         if (isPublisher) room.directorySync = Date.now();
         await this.flush(room);
-        return json({ viewers: room.viewers.length });
+        return json({ viewers: room.viewers.length, ...(isPublisher && { fallbackDemand: fallbackDemand(room) }) });
+      case "fallback": {
+        if (isPublisher) throw denied();
+        if (!room.fallbackMime) throw failure(409, "FALLBACK_UNAVAILABLE", "发送端没有启用兼容线路。");
+        if (Object.keys(body).some(key => key !== "reason" && key !== "step")) throw badRequest();
+        const report = playbackReport({ event: "path-switch", path: "https", reason: "switch", ...body });
+        participant.fallback = true;
+        participant.ready = true;
+        participant.expires = Date.now() + LEASE_MS;
+        recordPlayback(room, participant, report, Date.now());
+        await this.save(room);
+        return json({ ok: true, fallbackMime: room.fallbackMime });
+      }
       case "answer": {
         if (isPublisher) throw denied();
+        if (participant.fallback) throw failure(409, "FALLBACK_ACTIVE", "接收端已使用兼容线路。");
+        if (!participant.sessionId) throw failure(409, "FALLBACK_REQUIRED", "请切换到兼容线路。");
         const description = body.sessionDescription;
         const answerKey = await digest(typeof description?.sdp === "string" ? description.sdp : "");
         if (participant.ready) {
@@ -96,6 +146,7 @@ export class Room {
         try {
           await answer(this.env, participant.sessionId, description, participant.tracks);
         } catch (error) {
+          if (participant.supportsFallback) throw error;
           removeViewer(room, participant);
           await this.flush(room);
           throw error;
@@ -123,10 +174,11 @@ export class Room {
       throw failure(400, "INVALID_PASSWORD", "观看口令需为 1 至 16 位数字（0–9）。");
     }
     const publication = validatePublication(body.sessionDescription, body.tracks);
+    const fallbackMime = fallbackFormat(body.fallbackMime, publication.tracks);
     const token = crypto.randomUUID();
     const now = Date.now();
     const room = {
-      id, name, createdAt: now, viewers: [],
+      id, name, createdAt: now, viewers: [], ...(fallbackMime && { fallbackMime }),
       publisher: { key: await digest(token), ready: false, expires: now + LEASE_MS, tracks: null },
       passwordMac: await this.signPassword(id, password),
       attempts: {}, cleanup: [], directorySync: null,
@@ -147,7 +199,7 @@ export class Room {
     }
   }
 
-  async join(room, password, client) {
+  async join(room, password, client, canFallback, receivedAt) {
     if (!room.publisher.ready) throw gone();
     await this.checkPassword(room, password, client);
     // Until the SFU confirms a detached track is closed, it still occupies
@@ -158,27 +210,48 @@ export class Room {
     }
     const token = crypto.randomUUID();
     const viewer = {
-      key: await digest(token), sessionId: await createSession(this.env), tracks: null,
+      key: await digest(token), tracks: null, supportsFallback: canFallback,
+      playbackHealth: startPlaybackHealth(Date.now()),
       expires: Date.now() + LEASE_MS, ready: false,
     };
+    // The caller needs the seat token even if both SFU operations stall. One
+    // deadline includes queue time, session allocation and track subscription.
+    const remaining = Math.max(0, receivedAt + 6500 - Date.now());
+    const signal = canFallback ? AbortSignal.timeout(remaining) : undefined;
+    if (!canFallback || remaining > 0) {
+      try {
+        viewer.sessionId = await createSession(this.env, signal);
+      } catch (error) {
+        if (!canFallback) throw error;
+      }
+    }
     room.viewers.push(viewer);
     await this.save(room);
-    try {
-      const allocation = await subscribe(this.env, viewer.sessionId, room.publisher.sessionId, room.publisher.tracks);
-      viewer.tracks = allocation.tracks;
-      if (room.publisher.expires <= Date.now()) {
-        endRoom(room);
-        throw gone();
+    let sessionDescription = null;
+    if (viewer.sessionId) {
+      try {
+        const allocation = await subscribe(this.env, viewer.sessionId, room.publisher.sessionId, room.publisher.tracks, signal);
+        viewer.tracks = allocation.tracks;
+        sessionDescription = allocation.sessionDescription;
+      } catch (error) {
+        if (!canFallback) {
+          removeViewer(room, viewer);
+          await this.flush(room);
+          throw error;
+        }
       }
-      room.directorySync = Date.now();
-      await this.flush(room);
-      // A publisher-selected room password grants viewing access only.
-      return json({ token, sessionDescription: allocation.sessionDescription, iceServers: directIceServers });
-    } catch (error) {
-      if (room.viewers.includes(viewer)) removeViewer(room, viewer);
-      await this.flush(room);
-      throw error;
     }
+    if (room.publisher.expires <= Date.now()) {
+      endRoom(room);
+      await this.flush(room, { deferCleanup: canFallback });
+      throw gone();
+    }
+    room.directorySync = Date.now();
+    await this.flush(room, { deferCleanup: canFallback });
+    return json({
+      token, diagnosticId: viewer.playbackHealth.seatId, sessionDescription, iceServers: directIceServers,
+      ...(room.fallbackMime && { fallbackMime: room.fallbackMime }),
+    });
   }
 
   async signPassword(id, password) {
@@ -216,11 +289,17 @@ export class Room {
   }
 
   async save(room) {
+    checkPlayback(room, Date.now());
+    if (!fallbackDemand(room)) this.segments.clear();
     if (!room.publisher && !room.cleanup.length && room.directorySync === null) {
       await Promise.all([this.storage.delete("room"), this.storage.deleteAlarm()]);
+      emitPlaybackLogs(room);
       return;
     }
     const deadlines = room.viewers.map(viewer => viewer.expires);
+    for (const viewer of room.viewers) {
+      if (viewer.playbackHealth?.deadline != null) deadlines.push(viewer.playbackHealth.deadline);
+    }
     if (room.publisher) deadlines.push(room.publisher.expires);
     if (room.directorySync !== null) deadlines.push(room.directorySync);
     deadlines.push(...room.cleanup.map(item => item.nextTry));
@@ -228,9 +307,10 @@ export class Room {
       this.storage.put("room", room),
       this.storage.setAlarm(Math.max(Date.now() + 1000, Math.min(...deadlines))),
     ]);
+    emitPlaybackLogs(room);
   }
 
-  async flush(room) {
+  async flush(room, { deferCleanup = false } = {}) {
     // Save the outbox before network I/O so failed cleanup survives eviction.
     await this.save(room);
     const now = Date.now();
@@ -243,6 +323,7 @@ export class Room {
       try {
         const response = await directoryStub(this.env).fetch("https://directory/record", {
           method: "POST", body: JSON.stringify(entry),
+          ...(deferCleanup && { signal: AbortSignal.timeout(1500) }),
         });
         if (!response.ok) throw new Error("Directory unavailable");
         room.directorySync = null;
@@ -251,7 +332,9 @@ export class Room {
       }
       changed = true;
     }
-    const due = room.cleanup.filter(item => item.nextTry <= now);
+    // The saved alarm drains the outbox. A new fallback-capable viewer need
+    // not wait for another seat's SFU close before it receives its own token.
+    const due = deferCleanup ? [] : room.cleanup.filter(item => item.nextTry <= now);
     if (due.length) {
       await Promise.all(due.map(async item => {
         const [media, relay] = await Promise.allSettled([
@@ -296,11 +379,18 @@ function randomPassword() {
 }
 
 function enqueueClose(room, participant, viewer) {
+  if (!participant.sessionId && !participant.turnGrant) return;
   room.cleanup.push({
     sessionId: participant.sessionId, tracks: participant.tracks,
     turnGrant: participant.turnGrant ?? null,
-    nextTry: Date.now(), failures: 0, viewer,
+    nextTry: Date.now(), failures: 0, viewer, ...(!participant.sessionId && { mediaClosed: true }),
   });
+}
+
+async function bearerKey(request) {
+  const auth = /^Bearer ([a-f0-9-]{36})$/.exec(request.headers.get("Authorization") ?? "");
+  if (!auth) throw denied();
+  return digest(auth[1]);
 }
 
 function removeViewer(room, viewer) {
@@ -321,10 +411,12 @@ function endRoom(room) {
 
 function expireLeases(room, now) {
   if (room.publisher && room.publisher.expires <= now) {
+    checkPlayback(room, now);
     endRoom(room);
     return true;
   }
   const expired = room.viewers.filter(viewer => viewer.expires <= now);
+  checkPlayback(room, now, expired);
   for (const viewer of expired) removeViewer(room, viewer);
   return expired.length > 0;
 }
