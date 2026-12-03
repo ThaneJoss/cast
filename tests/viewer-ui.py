@@ -1,16 +1,19 @@
 """Exercise the built receiver with Python Playwright and a touch-capable Chromium.
 
     npm run build
-    python tests/viewer-ui.py
+    python -B tests/viewer-ui.py
 
-Set CHROME_BIN to override the system Chromium executable. The browser draws and
-plays a local canvas stream and uses its real fullscreen API for successful calls.
+Set CHROME_BIN to override the system Chromium executable. The browser draws a
+local canvas stream, records synthetic VP8/Opus segments and exercises its real
+media decoder and fullscreen API. All endpoints are served by local fixtures.
 """
 import os
 from pathlib import Path
 import shutil
+from time import monotonic
 
 from playwright.sync_api import expect, sync_playwright
+from https_viewer import DIAGNOSTIC_ID, check_https_cases
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "dist/client"
@@ -40,12 +43,21 @@ Element.prototype.requestFullscreen = function(options) {
 };
 if (scenario === 'unsupported') Element.prototype.requestFullscreen = undefined;
 const pendingRequests = window.pendingRequests = [];
+window.connectionCount = 0;
 
 window.RTCPeerConnection = class extends EventTarget {
     connectionState = 'connected';
     iceGatheringState = 'complete';
     async setRemoteDescription() {
         window.viewerPC = this;
+        connectionCount++;
+        if (scenario === 'https-cold' ||
+            (scenario.startsWith('ice-') && scenario !== 'ice-drops-playing' &&
+             (scenario !== 'ice-recovers' || connectionCount === 1))) {
+            this.connectionState = 'connecting';
+            this.iceConnectionState = 'checking';
+            return;
+        }
         // Let the joining tap's real activation expire before delivering media.
         if (scenario === 'expired') await new Promise(resolve => setTimeout(resolve, 6100));
         window.activationAtTrack = navigator.userActivation.isActive;
@@ -57,7 +69,8 @@ window.RTCPeerConnection = class extends EventTarget {
             ctx.fillStyle = ++frame % 2 ? 'red' : 'lime';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
         }, 100);
-        this.dispatchEvent(Object.assign(new Event('track'), { track: stream.getVideoTracks()[0] }));
+        this.track = stream.getVideoTracks()[0];
+        this.dispatchEvent(Object.assign(new Event('track'), { track: this.track }));
     }
     createAnswer() { return { type: 'answer', sdp: 'a=candidate:fixture' }; }
     setLocalDescription(answer) { this.localDescription = answer; }
@@ -65,14 +78,17 @@ window.RTCPeerConnection = class extends EventTarget {
 };"""
 
 
-def join_room(page, scenario, check_auth=False):
+def open_room(page, scenario, check_auth=False, webm=False):
+    origin = "https://cast.test" if webm else ORIGIN
     attempts = []
     reports = []
     errors = []
+    operations = []
+    held_leaves = []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
     def respond(route):
-        path = route.request.url.removeprefix(ORIGIN)
+        path = route.request.url.removeprefix(origin)
         if path in ("/", "/startup.js", "/styles.css", "/favicon.svg", "/app.js"):
             route.fulfill(path=ASSETS / (path.lstrip("/") or "index.html"))
         elif path == "/api/channels" and route.request.method == "GET":
@@ -80,22 +96,35 @@ def join_room(page, scenario, check_auth=False):
         elif path == "/api/channels/legacy/join":
             code = route.request.post_data_json["password"]
             attempts.append(code)
+            seat = f"fixture-{len(attempts)}"
+            operations.append(("join", seat))
             if code == LEGACY_CODE:
-                route.fulfill(json={"sessionDescription": {"type": "offer", "sdp": "fixture"},
-                                    "iceServers": [], "token": "fixture"})
+                subscription = {"sessionDescription": {"type": "offer", "sdp": "fixture"},
+                                "iceServers": [], "token": seat}
+                if webm:
+                    assert route.request.post_data_json.get("supportsFallback") is True
+                    subscription["fallbackMime"] = "video/webm;codecs=vp8,opus"
+                    subscription["diagnosticId"] = DIAGNOSTIC_ID
+                route.fulfill(json=subscription)
             else:
                 route.fulfill(status=403, json={"code": "BAD_PASSWORD", "error": "口令不正确。"})
-        elif path == "/api/channels/legacy/playback":
-            reports.append(route.request.post_data_json["event"])
-            route.fulfill(json={"ok": True})
-        elif path in {f"/api/channels/legacy/{action}" for action in ("answer", "heartbeat", "leave")}:
-            route.fulfill(json={"ok": True})
+        elif path in {f"/api/channels/legacy/{action}" for action in ("answer", "heartbeat", "leave", "playback")}:
+            action = path.rsplit("/", 1)[-1]
+            seat = route.request.headers["authorization"].removeprefix("Bearer ")
+            if action == "playback":
+                action = route.request.post_data_json["event"]
+                reports.append(action)
+            operations.append((action, seat))
+            if scenario.startswith("ice-") and action == "leave" and seat == "fixture-1":
+                held_leaves.append(route)
+            else:
+                route.fulfill(json={"ok": True})
         else:
             route.abort()
 
     page.add_init_script(f"const scenario = '{scenario}';\n" + LOCAL_MEDIA)
     page.route("**/*", respond)
-    page.goto(ORIGIN)
+    page.goto(origin)
     assert page.evaluate("matchMedia('(pointer: coarse)').matches && navigator.maxTouchPoints > 0")
     if check_auth:
         page.locator('a[href="#send"]').click()
@@ -119,8 +148,14 @@ def join_room(page, scenario, check_auth=False):
         expect(page.locator("#feedback")).to_have_text("口令不正确。")
         assert attempts == ["wrong fixture"] and not reports
         assert page.evaluate("!document.fullscreenElement && fullscreenRequests.length === 0")
+    return attempts, reports, errors, operations, held_leaves
+
+
+def join_room(page, scenario, check_auth=False):
+    attempts, reports, errors, _, _ = open_room(page, scenario, check_auth)
+    field = page.locator("#join-code")
     field.fill(LEGACY_CODE)
-    join.tap()
+    page.get_by_role("button", name="全屏观看").tap()
     wait_for_video(page)
     assert attempts[-1] == LEGACY_CODE
     return reports, errors
@@ -220,12 +255,9 @@ def check_failed_request(page, scenario):
         check_native(page, reports)
         expect(hint).to_be_hidden()
     else:
-        # The host finally approves after a transport failure. A fresh tap
+        # The host finally approves after the video track ends. A fresh tap
         # lets Chromium enter the original native element for this regression.
-        page.evaluate("""() => {
-            viewerPC.connectionState = 'failed';
-            viewerPC.dispatchEvent(new Event('connectionstatechange'));
-        }""")
+        page.evaluate("viewerPC.track.dispatchEvent(new Event('ended'))")
         expect(page.locator("#retry-media")).to_be_visible()
         expect(hint).to_be_hidden()
         page.locator("#connection-status").evaluate("""el =>
@@ -244,16 +276,85 @@ def check_failed_request(page, scenario):
     assert not errors, errors
 
 
+def check_ice_recovery(page, scenario):
+    attempts, _, errors, operations, held_leaves = open_room(page, scenario)
+    code = "incorrect" if scenario == "ice-wrong-code" else LEGACY_CODE
+    page.locator("#join-code").fill(code)
+    page.get_by_role("button", name="全屏观看").tap()
+    if scenario == "ice-wrong-code":
+        expect(page.locator("#feedback")).to_have_text("口令不正确。")
+        page.clock.fast_forward(60000)
+        assert attempts == [code] and operations == [("join", "fixture-1")] and not errors
+        return
+    connecting = page.locator('#connection-status[data-stage="connecting"]')
+    if scenario == "ice-drops-playing":
+        with page.expect_response("**/heartbeat", timeout=12000):
+            wait_for_video(page)
+        page.evaluate("window.originalViewer = document.getElementById('viewer')")
+        assert page.evaluate("originalViewer === document.fullscreenElement && fullscreenRequests.length === 1")
+    else:
+        expect(connecting).to_be_visible()
+    fail_ice = """() => {
+        viewerPC.iceConnectionState = 'failed';
+        viewerPC.dispatchEvent(new Event('iceconnectionstatechange'));
+    }"""
+    page.evaluate(fail_ice)
+    # Keep the first leave unanswered so merely sending it cannot unlock a seat.
+    deadline = monotonic() + 5
+    while not held_leaves and monotonic() < deadline:
+        page.wait_for_timeout(25)
+    assert len(held_leaves) == 1 and attempts == [LEGACY_CODE], operations
+    if scenario == "ice-drops-playing":
+        expect(page.locator('#viewer.waiting #connection-status[data-stage="releasing"]')).to_be_visible()
+        assert page.evaluate("originalViewer === document.fullscreenElement && !originalViewer.querySelector('video').srcObject")
+    if scenario == "ice-exit":
+        page.locator("#leave").tap()
+        expect(page.get_by_role("button", name="旧通道")).to_be_visible()
+    held_leaves[0].fulfill(status=503 if scenario == "ice-no-release" else 200,
+                           json={"ok": scenario != "ice-no-release"})
+    if scenario in ("ice-recovers", "ice-drops-playing"):
+        with page.expect_response("**/heartbeat", timeout=12000):
+            wait_for_video(page)
+        assert ("first-frame", "fixture-2") in operations, operations
+        if scenario == "ice-drops-playing":
+            assert page.evaluate("""originalViewer === document.getElementById('viewer') &&
+                originalViewer === document.fullscreenElement && fullscreenRequests.length === 1 &&
+                !fullscreenTransitions.includes(null)""")
+        page.locator("#viewer").tap()
+        page.locator("#leave").tap()
+        expect(page.get_by_role("button", name="旧通道")).to_be_visible()
+        assert ("heartbeat", "fixture-2") in operations and ("leave", "fixture-2") in operations, operations
+    elif scenario == "ice-no-release":
+        expect(page.locator("#retry-media")).to_be_visible()
+    elif scenario == "ice-fails":
+        with page.expect_request("**/leave"):
+            page.wait_for_function("connectionCount === 2 && viewerPC.iceConnectionState === 'checking'")
+            expect(connecting).to_be_visible()
+            page.evaluate(fail_ice)
+        expect(page.locator("#retry-media")).to_be_visible()
+    # Age past the connection and heartbeat deadlines to catch delayed retries.
+    page.clock.fast_forward(60000)
+    if scenario in ("ice-exit", "ice-no-release"):
+        assert attempts == [LEGACY_CODE] and ("heartbeat", "fixture-1") not in operations
+    else:
+        assert attempts == [LEGACY_CODE, LEGACY_CODE], operations
+        assert operations.index(("leave", "fixture-1")) < operations.index(("join", "fixture-2")), operations
+        assert ("answer", "fixture-2") in operations, operations
+    assert not errors, errors
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("CHROME_BIN") or shutil.which("chromium"))
         try:
             assert (ASSETS / "app.js").is_file(), "Run npm run build before the receiver test"
-            for scenario in ("native", "expired", "reject", "pending", "unsupported"):
+            for scenario in ("native", "expired", "reject", "pending", "unsupported",
+                             "ice-recovers", "ice-drops-playing", "ice-fails", "ice-exit",
+                             "ice-no-release", "ice-wrong-code"):
                 # Select the embedded Android recovery UI while the local
                 # Chromium still provides the gesture, rendering and full screen.
                 user_agent = None
-                if scenario in ("pending", "unsupported"):
+                if scenario in ("pending", "unsupported") or scenario.startswith("ice-"):
                     user_agent = "Mozilla/5.0 (Linux; Android 8.0; fixture; wv) Chrome/75.0 Mobile"
                 page = browser.new_page(has_touch=True, user_agent=user_agent)
                 try:
@@ -261,10 +362,14 @@ if __name__ == "__main__":
                         check_touch_fullscreen(page)
                     elif scenario == "expired":
                         check_expired_activation(page)
+                    elif scenario.startswith("ice-"):
+                        page.clock.install()
+                        check_ice_recovery(page, scenario)
                     else:
                         check_failed_request(page, scenario)
                 finally:
                     page.close()
+            check_https_cases(browser, open_room, LEGACY_CODE)
         finally:
             browser.close()
-    print("Touch fullscreen, expired activation, request recovery and receiver authorization passed.")
+    print("Touch fullscreen, receiver authorization, ICE reconnection and HTTPS media recovery passed.")

@@ -32,6 +32,7 @@ export function createApp(t, { turn } = {}) {
   const sessions = new Map();
   const fixtureErrors = [];
   let failSubscription = false;
+  let failOperation;
 
   async function handleSfu(request) {
     const { hostname, pathname } = new URL(request.url);
@@ -50,6 +51,10 @@ export function createApp(t, { turn } = {}) {
     const body = await request.text();
     const payload = body ? JSON.parse(body) : null;
     calls.push({ id, action, payload, method: request.method });
+    if (failOperation && (id === "new" ? "sessions/new" : action) === failOperation) {
+      failOperation = undefined;
+      return Response.json({ errorCode: "internal_error" }, { status: 502 });
+    }
 
     if (id === "new") {
       assert.equal(request.method, "POST");
@@ -187,6 +192,8 @@ export function createApp(t, { turn } = {}) {
 
   return {
     request, createRoom, startRoom, calls, sessions,
+    raw: (path, init) => runtime.dispatchFetch("https://cast.example/api/" + path, init),
+    failNextSfu(operation) { failOperation = operation; },
     failNextSubscription() { failSubscription = true; },
   };
 }

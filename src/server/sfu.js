@@ -1,5 +1,8 @@
 const API = "https://rtc.live.cloudflare.com/v1";
 const TRACK_NAMES = { video: "screen", audio: "audio" };
+// SFU operations can wait five seconds for connectivity. Two cleanup calls
+// still fit inside the client's 15-second signaling timeout.
+const CLEANUP_TIMEOUT = 6500;
 
 function failure(status, code, message) {
   return Object.assign(new Error(message), { status, code });
@@ -13,12 +16,18 @@ function mediaError() {
   return failure(502, "MEDIA_ERROR", "媒体服务未能完成本次连接，请重新连接。");
 }
 
+function unconfirmedResponse() {
+  return Object.assign(mediaError(), { unconfirmed: true });
+}
+
 function unavailable() {
   return failure(503, "MEDIA_UNAVAILABLE", "媒体服务暂时不可用。");
 }
 
-async function requestJson(url, secret, method, body, allowExpiredSession = false) {
-  const headers = { Authorization: `Bearer ${secret}` };
+async function call(env, method, path, body, { allowExpiredSession = false, timeout = 9000, signal } = {}) {
+  if (!env.SFU_APP_ID || !env.SFU_APP_SECRET) throw unavailable();
+  const url = `${API}/apps/${encodeURIComponent(env.SFU_APP_ID)}/sessions/${path}`;
+  const headers = { Authorization: `Bearer ${env.SFU_APP_SECRET}` };
   if (body !== undefined) headers["Content-Type"] = "application/json";
 
   let response;
@@ -29,27 +38,26 @@ async function requestJson(url, secret, method, body, allowExpiredSession = fals
       headers,
       body: JSON.stringify(body),
       redirect: "manual",
-      signal: AbortSignal.timeout(9000),
+      signal: signal ?? AbortSignal.timeout(timeout),
     });
-    if (response.status >= 300 && response.status < 400) throw mediaError();
     data = await response.json();
   } catch {
-    throw mediaError();
+    // A lost response can follow a successful SFU mutation. Keep any HTTP
+    // status we did receive, including when the body was truncated.
+    if (!response) throw unconfirmedResponse();
   }
-  if (allowExpiredSession && response.status === 410 && data?.errorCode === "session_error") {
-    return null;
+  if (allowExpiredSession && response.status === 410) {
+    if (data?.errorCode === "session_error") return null;
+    throw unconfirmedResponse();
   }
-  if (!response.ok || !data || typeof data !== "object" || data.errorCode) {
-    if ([401, 403, 429, 503].includes(response.status)) throw unavailable();
-    throw mediaError();
+  // A gateway timeout does not say whether its upstream applied the mutation.
+  if ([504, 524].includes(response.status)) throw unconfirmedResponse();
+  if ([401, 403, 429, 503].includes(response.status)) throw unavailable();
+  if (!response.ok || data?.errorCode) throw mediaError();
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw unconfirmedResponse();
   }
   return data;
-}
-
-function call(env, method, path, body, allowExpiredSession) {
-  if (!env.SFU_APP_ID || !env.SFU_APP_SECRET) throw unavailable();
-  const url = `${API}/apps/${encodeURIComponent(env.SFU_APP_ID)}/sessions/${path}`;
-  return requestJson(url, env.SFU_APP_SECRET, method, body, allowExpiredSession);
 }
 
 function validMid(mid) {
@@ -88,8 +96,8 @@ function readDescription(description, type, expectedTracks) {
   return { tracks, sessionDescription: { type, sdp } };
 }
 
-export async function createSession(env) {
-  const result = await call(env, "POST", "new");
+export async function createSession(env, signal) {
+  const result = await call(env, "POST", "new", undefined, { signal });
   if (typeof result.sessionId !== "string" || !result.sessionId.length) throw mediaError();
   return result.sessionId;
 }
@@ -107,12 +115,12 @@ export async function publish(env, sessionId, publication) {
   return trackResult(result, tracks, "answer");
 }
 
-export async function subscribe(env, sessionId, publisherSessionId, sourceTracks) {
+export async function subscribe(env, sessionId, publisherSessionId, sourceTracks, signal) {
   const result = await call(env, "POST", `${encodeURIComponent(sessionId)}/tracks/new`, {
     tracks: sourceTracks.map(({ kind }) => ({
       location: "remote", sessionId: publisherSessionId, kind, trackName: TRACK_NAMES[kind],
     })),
-  });
+  }, { signal });
   return trackResult(result, sourceTracks, "offer");
 }
 
@@ -133,14 +141,15 @@ function trackResult(result, requested, expectedType) {
   return { tracks: allocated, sessionDescription: { type: expectedType, sdp: sessionDescription.sdp } };
 }
 
-export async function answer(env, sessionId, description, expectedTracks) {
+export async function answer(env, sessionId, description, expectedTracks, signal) {
   const { sessionDescription } = readDescription(description, "answer", expectedTracks);
-  await call(env, "PUT", `${encodeURIComponent(sessionId)}/renegotiate`, { sessionDescription });
+  await call(env, "PUT", `${encodeURIComponent(sessionId)}/renegotiate`, { sessionDescription }, { signal });
 }
 
 export async function closeTracks(env, sessionId, tracks) {
   const path = encodeURIComponent(sessionId);
-  if (tracks == null) {
+  const needsDiscovery = tracks == null;
+  if (needsDiscovery) {
     // A timeout during allocation can leave the caller without assigned mids.
     tracks = await remainingTracks(env, path);
   }
@@ -148,27 +157,37 @@ export async function closeTracks(env, sessionId, tracks) {
   const mids = tracks.map(t => t.mid);
   if (!mids.every(validMid)) throw mediaError();
 
-  const result = await call(env, "PUT", `${path}/tracks/close`, {
-    tracks: mids.map(mid => ({ mid })), force: true,
-  }, true);
-  if (!result) return;
-  if (!Array.isArray(result.tracks)) throw mediaError();
+  let result;
+  try {
+    result = await call(env, "PUT", `${path}/tracks/close`, {
+      tracks: mids.map(mid => ({ mid })), force: true,
+    }, { allowExpiredSession: true, timeout: CLEANUP_TIMEOUT });
+  } catch (error) {
+    if (!error.unconfirmed) throw error;
+  }
+  if (result === null) return; // SFU confirmed that the session has expired.
+  const acknowledged = Array.isArray(result?.tracks) ? result.tracks : [];
   const verify = new Set();
   for (const mid of mids) {
-    const track = result.tracks.find(t => t?.mid === mid);
-    if (!track) throw mediaError();
-    if (track.errorCode === "close_track_error") verify.add(mid);
+    const track = acknowledged.find(t => t?.mid === mid);
+    if (!track || track.errorCode === "close_track_error") verify.add(mid);
     else if (track.errorCode) throw mediaError();
   }
-  if (verify.size) {
-    const remaining = await remainingTracks(env, path);
-    if (remaining.some(t => verify.has(t.mid))) throw mediaError();
-  }
+  if (!verify.size) return;
+  // A cleanup without known mids already queried the session. Its next alarm
+  // starts with the same authoritative read, so avoid a third request here.
+  if (needsDiscovery) throw mediaError();
+  const remaining = await remainingTracks(env, path);
+  if (remaining.some(t => verify.has(t.mid))) throw mediaError();
 }
 
 async function remainingTracks(env, path) {
-  const session = await call(env, "GET", path, undefined, true);
-  if (!session || session.tracks === undefined) return [];
-  if (!Array.isArray(session.tracks) || !session.tracks.every(t => validMid(t?.mid))) throw mediaError();
+  const session = await call(env, "GET", path, undefined, { allowExpiredSession: true, timeout: CLEANUP_TIMEOUT });
+  if (session === null) return [];
+  if (!Array.isArray(session.tracks) ||
+      !session.tracks.every(t => validMid(t?.mid) && ["active", "inactive"].includes(t.status)) ||
+      new Set(session.tracks.map(t => t.mid)).size !== session.tracks.length) {
+    throw mediaError();
+  }
   return session.tracks.filter(t => t.status !== "inactive");
 }

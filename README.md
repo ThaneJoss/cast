@@ -1,6 +1,6 @@
 # 同屏
 
-用 Windows Chrome 共享屏幕、窗口或标签页，在另一台电脑或安卓平板上凭口令观看。发送端上传一路 WebRTC 媒体，Cloudflare Realtime SFU 为每个接收端转发。双方可以使用不同网络。
+用 Windows Chrome 共享屏幕、窗口或标签页，在另一台电脑或安卓平板上凭口令观看。接收端优先通过 Cloudflare Realtime SFU 观看低延迟视频。媒体网络受阻时，支持的浏览器会自动切换到本站的 HTTPS 网页线路，继续播放画面和已共享的声音。
 
 **访问 [cast.thanejoss.com](https://cast.thanejoss.com)**
 
@@ -30,10 +30,10 @@ npm run build
 
 ## 架构与发布
 
-- `public/index.html` 直接提供首页和角色入口。`app.js` 与 `src/client/media.js` 由 Vite 打包为兼容 Chromium 75 的浏览器脚本，供安卓 WebView 接收端使用。媒体直接通过 WebRTC 传入 SFU，再转发给已获准的接收端。
-- `src/server/` 校验口令和会话权限、代办 SFU 信令。每个通道有独立的 Room Durable Object，Directory 维护已上线通道的目录。网站不录制或保存媒体。
+- `public/index.html` 直接提供首页和角色入口。Vite 将接收端打包为兼容 Chromium 75 的脚本。常规投屏由发送端上传一路 WebRTC 音视频，再由 SFU 转发。
+- `src/server/` 校验口令和会话权限、代办 SFU 信令。每个通道有独立的 Room Durable Object，Directory 维护在线目录。接收端通过口令验证后，Room 通知发送端在尝试 SFU 的同时准备短 WebM 片段。主线路确认出画、观众退出或预热到期都会释放该席位的预热需求。片段仅在 Room 内存保留数秒，只有已授权并切换到网页线路的席位可以读取。
 - `SFU_APP_ID` 和 `SFU_APP_SECRET` 用于 SFU。已有部署应保留 `TURN_KEY_ID` 和 `TURN_KEY_SECRET` 两个 Worker secrets，供服务端撤销升级前签发的中继凭据。
-- 服务端接受已加入接收端上报的连接、首帧、需要手动播放、进入原生全屏和故障状态，在 Worker 日志中以 `viewer_playback` 记录。字段仅包含限定的阶段、连接状态、候选类型、协议以及是否收到或解码视频等布尔值。
+- 在 Workers Logs 中筛选 `message = viewer_experience`，按失败页上的排查编号 `seatId` 查看首帧耗时、线路和解码状态。接收端从点击观看起计时，5 秒仍未显示首帧就上报；服务端也会从收到加入请求起独立计时。两端共用同一席位的严重日志标记。等待用户确认播放会记录手势状态，切线路和点播放都延续首次观看计时。查询 `severity = critical` 查看超时或最终故障，`stage = recovered` 表示随后确认出画。`decoder-stalled` 和 `decoder-resumed` 分别记录已缓冲画面的解码停顿与恢复。日志不含口令、令牌、媒体内容或 SDP。
 - `wrangler.jsonc` 定义生产 Worker `cast`、正式域名和运行时绑定。`exports` 沿用两个已有 SQLite 类 `Room`、`Directory`，分别对应 `ROOMS` 和 `DIRECTORY`。[Durable Object 类声明](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/)
 - 功能分支通过中文 PR 合入 `main`。GitHub Actions 运行 `npm test` 和 `npm run build`。合入 `main` 后，Cloudflare Workers Builds 自动发布到生产环境。[GitHub CI](https://github.com/ThaneJoss/github-ci)
 
@@ -48,7 +48,7 @@ python tests/browser-smoke.py https://cast.thanejoss.com
 
 也可在 GitHub Actions 中手动运行「线上投屏验收」。此工作流在 Windows 和 Linux 的 Chrome 上共享测试动画，另用固定版本的 Chromium 75 打开生产首页及两种角色入口，验证接收端能加载在线通道。
 
-发送端和新加入的接收端使用公开 STUN 服务发现连接地址，媒体直接连接 SFU。观看口令只授权观看该通道。服务端已停止签发账户计费的 TURN 凭据。必须经过 TURN 中继才能连到 SFU 的接收端将无法观看。
+首页和接收页加载时会先请求本站的 ICE 配置并探测本地 WebRTC 能否收集连接地址。接收端可在加入时复用配置相同的已预热连接；实际媒体线路由通过口令验证后的协商和画面确认。点击「全屏观看」后满 3 秒还没有显示首帧，就在原席位启动 HTTPS 回退。明确发现媒体线路不可用时会提前切换。网页线路需要发送端支持 WebM 录制、接收端支持相应的 Media Source Extensions 编解码格式，常规采样上限为 1280×720、12 帧/秒。旧版发送端开启的通道继续通过 SFU 播放。
 
 ### 在 PR 显示 Cloudflare 构建状态
 
