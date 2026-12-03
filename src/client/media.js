@@ -15,16 +15,22 @@ async function request(path, { body, token, signal, keepalive = false } = {}) {
   let response;
   let data;
   try {
-    response = await fetch(path, {
+    const init = {
       method: body === undefined ? "GET" : "POST",
       headers: {
         ...(body !== undefined && { "Content-Type": "application/json" }),
         ...(token && { Authorization: `Bearer ${token}` }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      // Chromium 75 rejects keepalive JSON with the default CORS mode, even on this origin.
+      mode: "same-origin",
       cache: "no-store",
       keepalive,
       signal: controller.signal,
+    };
+    response = await fetch(path, init).catch(error => {
+      if (!keepalive || controller.signal.aborted || document.visibilityState !== "visible") throw error;
+      return fetch(path, { ...init, keepalive: false });
     });
     data = await response.json().catch(() => null);
   } catch {
@@ -102,7 +108,7 @@ export async function publishScreen(stream, options = {}) {
     session.startHeartbeats();
     return { id: room.id, name: room.name, password: room.password, stop: session.stop };
   } catch (error) {
-    session.failSetup(error);
+    return session.failSetup(error);
   }
 }
 
@@ -152,7 +158,7 @@ export async function watchRoom(id, password, options = {}) {
     session.playbackStep = "play";
     options.onProgress?.("waiting-video", "视频网络已连接，正在等待画面…");
     await session.waitForState(["track"], () => stream.getVideoTracks().length > 0,
-      8_000, "视频网络已连接，但未收到视频轨道。");
+      8_000, new Error("视频网络已连接，但未收到视频轨道。"));
     session.startHeartbeats();
     return { stream, stop: session.stop, ...reporters };
   } catch (error) {
@@ -163,9 +169,9 @@ export async function watchRoom(id, password, options = {}) {
       connect: "无法连接视频网络，请检查网络后重试。",
     };
     if (session.playbackStep && error.name !== "AbortError" && !/[\u3400-\u9fff]/.test(error.message)) {
-      session.failSetup(new Error(messages[session.playbackStep] || "无法开始播放。", { cause: error }));
+      error = new Error(messages[session.playbackStep] || "无法开始播放。", { cause: error });
     }
-    session.failSetup(error);
+    return session.failSetup(error, options);
   }
 }
 
@@ -201,6 +207,22 @@ function bounded(operation, milliseconds) {
   return Promise.race([operation, deadline]).finally(() => clearTimeout(timer));
 }
 
+async function waitForRelease(released, signal) {
+  if (!signal) return released;
+  if (signal.aborted) throw signal.reason ?? abortError();
+  let cancel;
+  const cancelled = new Promise((_, reject) => {
+    cancel = () => reject(signal.reason ?? abortError());
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+  try {
+    // Navigation cancels the wait while the authenticated leave finishes independently.
+    return await Promise.race([released, cancelled]);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
 // One browser connection owns its tracks, server lease and shutdown listeners.
 class MediaSession {
   constructor(stream, { onEnd, signal }) {
@@ -225,6 +247,12 @@ class MediaSession {
     if (this.signal.aborted) throw this.endReason;
   }
 
+  transportError(message) {
+    const error = new Error(message);
+    if (this.playbackStep) error.code = "MEDIA_TRANSPORT_FAILED";
+    return error;
+  }
+
   async createConnection(iceServers) {
     if (!Array.isArray(iceServers)) {
       ({ iceServers } = await request("/api/ice", { signal: this.signal }));
@@ -232,14 +260,14 @@ class MediaSession {
     this.checkOpen();
     this.hasRelay = iceServers.some(server => [].concat(server.urls || []).some(url => /^turns?:/i.test(url)));
     this.pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
-    const changed = () => {
-      const states = [this.pc.connectionState, this.pc.iceConnectionState];
+    const changed = event => {
+      const states = [this.pc.connectionState, this.pc.iceConnectionState, event.target?.state];
       if (states.includes("failed")) {
-        this.close(new Error("媒体网络连接失败，请重新连接。"));
+        this.close(this.transportError("媒体网络连接失败，请重新连接。"));
       } else if (states.includes("disconnected")) {
         // Brief network changes may recover on the existing transport.
         if (!this.disconnectTimer) {
-          this.disconnectTimer = setTimeout(() => this.close(new Error("媒体连接已中断。")), 12_000);
+          this.disconnectTimer = setTimeout(() => this.close(this.transportError("媒体连接已中断。")), 12_000);
         }
       } else {
         clearTimeout(this.disconnectTimer);
@@ -248,6 +276,9 @@ class MediaSession {
     };
     this.listen(this.pc, "connectionstatechange", changed);
     this.listen(this.pc, "iceconnectionstatechange", changed);
+    if (this.playbackStep) this.listen(this.pc, "track", ({ receiver }) => {
+      if (receiver?.transport) this.listen(receiver.transport, "statechange", changed);
+    });
     return this.pc;
   }
 
@@ -272,7 +303,8 @@ class MediaSession {
     const ready = async () => {
       const dtls = (pc.getReceivers?.() ?? []).map(receiver => receiver.transport?.state).filter(Boolean);
       const states = [pc.connectionState, pc.iceConnectionState, ...dtls];
-      if (states.includes("failed") || states.includes("closed")) throw new Error("媒体安全连接未能建立。");
+      if (states.includes("failed")) throw this.transportError("媒体安全连接未能建立。");
+      if (states.includes("closed")) throw new Error("媒体安全连接未能建立。");
       if (states.includes("disconnected")) return false;
       if (this.renderedFrame) return true;
       if (pc.connectionState === "connected") return true;
@@ -284,10 +316,10 @@ class MediaSession {
       return (await playbackFacts(pc).catch(() => ({}))).received === true;
     };
     await this.waitForState(["connectionstatechange", "iceconnectionstatechange"], ready,
-      25_000, "视频网络连接超时，请切换网络后重试。", 1_000);
+      25_000, this.transportError("视频网络连接超时，请切换网络后重试。"), 1_000);
   }
 
-  waitForState(events, isReady, timeout, timeoutMessage, pollInterval) {
+  waitForState(events, isReady, timeout, timeoutError, pollInterval) {
     this.checkOpen();
     return new Promise((resolve, reject) => {
       let finished = false;
@@ -306,7 +338,7 @@ class MediaSession {
         catch (error) { finish(error); }
       };
       const abort = () => finish(this.endReason);
-      const timer = setTimeout(() => finish(timeoutMessage && new Error(timeoutMessage)), timeout);
+      const timer = setTimeout(() => finish(timeoutError), timeout);
       const poll = pollInterval && setInterval(check, pollInterval);
       for (const event of events) this.pc.addEventListener(event, check);
       this.signal.addEventListener("abort", abort, { once: true });
@@ -403,15 +435,24 @@ class MediaSession {
     this.pc?.close();
     for (const track of this.stream.getTracks()) track.stop();
     const released = this.release();
-    if (this.active && error) this.onEnd?.(error.message, reasonCode);
+    if (this.active && error) {
+      this.onEnd?.(error.message, error.code === "MEDIA_TRANSPORT_FAILED" ? "media_transport_failed" : reasonCode);
+    }
     return released;
   }
 
-  failSetup(error) {
+  async failSetup(error, { signal, onProgress } = {}) {
     // A stopped capture can make a pending WebRTC method reject with InvalidStateError.
     // Preserve the original reason so callers distinguish a cancellation from an outage.
     const cause = this.signal.aborted ? this.endReason : error;
-    this.close(cause);
+    const released = this.close(cause);
+    if (cause.code === "MEDIA_TRANSPORT_FAILED") {
+      if (!signal?.aborted) onProgress?.("releasing", "正在结束上一次媒体连接…");
+      const confirmed = await waitForRelease(released, signal);
+      if (signal?.aborted) throw signal.reason ?? abortError();
+      // A second subscription must never use another seat while cleanup is uncertain.
+      if (!confirmed) throw new Error(cause.message, { cause });
+    }
     throw cause;
   }
 }

@@ -310,6 +310,8 @@ function joinForm(room, { error, codeToRetry } = {}) {
   let fullscreenTimer;
   let frameCallback;
   let attemptedCode;
+  let autoRetried = false;
+  const repeatFailure = "重试后仍无法直连媒体服务器，请切换网络后重新连接。";
 
   function showControls() {
     viewer.classList.remove("quiet");
@@ -370,7 +372,7 @@ function joinForm(room, { error, codeToRetry } = {}) {
     reports?.reportFirstFrame();
     chromeReceiver.hidden = !embeddedAndroid;
     if (!nativeFullscreen) explainFullscreen();
-    else if (navigator.userActivation?.isActive) enterNativeFullscreen();
+    else if (document.fullscreenElement !== viewer && navigator.userActivation?.isActive) enterNativeFullscreen();
   }
 
   function waitForFrame() {
@@ -385,14 +387,15 @@ function joinForm(room, { error, codeToRetry } = {}) {
   }
 
   async function startVideo() {
+    const stream = video.srcObject;
     play.hidden = true;
     status.textContent = "正在等待投屏画面…";
     waitForFrame();
     try {
       await video.play();
-      firstFrame();
+      if (video.srcObject === stream) firstFrame();
     } catch (cause) {
-      if (signal.aborted || failed || frameShown) return;
+      if (signal.aborted || failed || frameShown || video.srcObject !== stream) return;
       clearTimeout(noFrameTimer);
       if (cause.name === "NotAllowedError") {
         if (!userPlayNeeded) {
@@ -421,7 +424,7 @@ function joinForm(room, { error, codeToRetry } = {}) {
   function progress(stage, description) {
     if (signal.aborted || failed || frameShown || !play.hidden || !retry.hidden) return;
     status.dataset.stage = stage;
-    status.textContent = description;
+    status.textContent = autoRetried && stage === "authorizing" ? "正在重新加入通道，建立新的媒体连接…" : description;
   }
 
   function receiveReporters(authorized) {
@@ -432,19 +435,39 @@ function joinForm(room, { error, codeToRetry } = {}) {
     if (nativeFullscreenSeen) reports.reportFullscreen();
   }
 
-  function showFailure(reason) {
-    failed = true;
+  function resetPlayer() {
     frameShown = false;
-    clearFullscreenRequest();
-    fullscreenHelp.hidden = chromeReceiver.hidden = true;
-    clearTimeout(quietTimer);
     clearTimeout(noFrameTimer);
+    clearTimeout(quietTimer);
+    clearFullscreenRequest();
+    if (frameCallback !== undefined) video.cancelVideoFrameCallback(frameCallback);
+    frameCallback = undefined;
     video.srcObject = null;
     viewer.classList.remove("has-stream", "quiet");
-    viewer.classList.add("waiting", "expanded");
+    viewer.classList.add("waiting");
+    message.hidden = false;
+    play.hidden = retry.hidden = full.hidden = fullscreenHelp.hidden = chromeReceiver.hidden = true;
+  }
+
+  async function reconnect(released) {
+    // Keeping the player mounted preserves a fullscreen grant across SFU sessions.
+    resetPlayer();
+    progress("releasing", "正在结束上一次媒体连接…");
+    if (!await released || signal.aborted) return false;
+    autoRetried = true;
+    session = reports = undefined;
+    userPlayNeeded = false;
+    nativeFullscreenSeen = document.fullscreenElement === viewer;
+    await connect(attemptedCode);
+    return true;
+  }
+
+  function showFailure(reason) {
+    failed = true;
+    resetPlayer();
+    viewer.classList.add("expanded");
     releaseNativeFullscreen();
-    message.hidden = retry.hidden = false;
-    full.hidden = play.hidden = true;
+    retry.hidden = false;
     status.textContent = reason;
     retry.focus({ preventScroll: true });
   }
@@ -455,7 +478,11 @@ function joinForm(room, { error, codeToRetry } = {}) {
       receiver(reason);
       return;
     }
-    showFailure(reason);
+    if (code === "media_transport_failed" && !autoRetried && session) {
+      const retried = await reconnect(session.stop());
+      if (retried || signal.aborted) return;
+    }
+    showFailure(autoRetried && code === "media_transport_failed" ? repeatFailure : reason);
     try {
       const channels = await listRooms({ signal });
       if (!signal.aborted && !channels.some(channel => channel.id === room.id)) receiver("投屏已结束。");
@@ -481,6 +508,10 @@ function joinForm(room, { error, codeToRetry } = {}) {
       if (!frameShown) waitForFrame();
     } catch (cause) {
       if (signal.aborted) return;
+      if (cause.code === "MEDIA_TRANSPORT_FAILED" && !autoRetried) {
+        // watchRoom releases its old SFU seat before allowing this retry.
+        return reconnect(true);
+      }
       if (cause.code === "BAD_PASSWORD") {
         joinForm(room, { error: cause });
         return;
@@ -489,7 +520,9 @@ function joinForm(room, { error, codeToRetry } = {}) {
         receiver("投屏已结束。");
         return;
       }
-      showFailure(messageFor(cause, "建立媒体连接失败，请重新连接。"));
+      showFailure(autoRetried && cause.code === "MEDIA_TRANSPORT_FAILED"
+        ? repeatFailure
+        : messageFor(cause, "建立媒体连接失败，请重新连接。"));
     }
   }
 
