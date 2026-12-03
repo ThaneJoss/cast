@@ -108,12 +108,15 @@ function player(t, serve) {
   });
   const failures = [];
   const ended = t.mock.fn();
+  const decoder = [];
   const controller = new AbortController();
-  const stop = playSegments(video, { url: "/room", mime: soundMime, token: "seat", signal: controller.signal },
-    { onFailure: reason => failures.push(reason), onEnded: ended });
+  const stop = playSegments(video, { url: "/room", mime: soundMime, token: "seat", signal: controller.signal }, {
+    onFailure: reason => failures.push(reason), onEnded: ended,
+    onDecoderStall: () => decoder.push("stalled"), onDecoderResume: () => decoder.push("resumed"),
+  });
   t.after(stop);
   source.dispatchEvent(new Event("sourceopen"));
-  return { buffer, video, controller, paths, appended, failures, revoke, ended };
+  return { buffer, video, controller, paths, appended, failures, revoke, ended, decoder };
 }
 
 test("independent segments append serially in sequence with the opaque cursor; duplicates are ignored", async t => {
@@ -171,6 +174,33 @@ test("successive recordings align to the playable A/V end and can cross a residu
   });
   p.video.dispatchEvent(new Event("waiting"));
   assert.ok(p.video.currentTime >= 1.499 && p.video.currentTime <= 1.52);
+  assert.deepEqual(p.failures, []);
+});
+
+test("a frozen decoder is woken once with buffered media ahead; only new frames and actual playback report recovery", async t => {
+  const p = player(t, i => i === 1
+    ? new Response(new Uint8Array([1]), { headers: { "X-Cast-Cursor": "one" } })
+    : new Response(null, { status: 204 }));
+  await tick();
+  Object.assign(p.video, {
+    currentTime: 9.586, readyState: 2, videoWidth: 640, webkitDecodedFrameCount: 123,
+    buffered: { length: 1, start: () => 7.08, end: () => 12.77 },
+  });
+  t.mock.timers.tick(250);
+  t.mock.timers.tick(750);
+  assert.deepEqual(p.decoder, []);
+  t.mock.timers.tick(250);
+  assert.deepEqual(p.decoder, ["stalled"]);
+  assert.ok(Math.abs(p.video.currentTime - 9.686) < 0.001);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(p.decoder, ["stalled"]);
+  p.video.currentTime += 0.1;
+  t.mock.timers.tick(250);
+  assert.deepEqual(p.decoder, ["stalled"]);
+  p.video.currentTime += 0.1;
+  p.video.webkitDecodedFrameCount++;
+  t.mock.timers.tick(250);
+  assert.deepEqual(p.decoder, ["stalled", "resumed"]);
   assert.deepEqual(p.failures, []);
 });
 

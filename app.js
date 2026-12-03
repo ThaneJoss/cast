@@ -473,6 +473,12 @@ function joinForm(room, { error, codeToRetry } = {}) {
         onEnded() {
           if (generation === sourceGeneration && !signal.aborted) receiver("投屏已结束。");
         },
+        onDecoderStall() {
+          if (generation === sourceGeneration) reports?.reportDecoderStall(true);
+        },
+        onDecoderResume() {
+          if (generation === sourceGeneration) reports?.reportDecoderStall(false);
+        },
       });
       viewer.classList.add("has-stream");
       observeFrame();

@@ -146,6 +146,7 @@ export async function watchRoom(id, password, options = {}) {
       password, supportsFallback: supportsFallback || undefined,
     }, id);
     session.playbackStep = "configure";
+    let decoderStallDelivery;
     const reporters = {
       stop: session.stop,
       reportFirstFrame(path = session.path) {
@@ -172,6 +173,15 @@ export async function watchRoom(id, password, options = {}) {
         const reasons = { startup_timeout: "stalled", stalled: "stalled", decode: "decode", network: "download" };
         if (session.path === "https" && Object.prototype.hasOwnProperty.call(reasons, reason)) {
           session.report("failure", "https", reasons[reason]);
+        }
+      },
+      reportDecoderStall(stalled) {
+        if (session.path !== "https") return;
+        if (stalled === true) {
+          decoderStallDelivery ??= session.report("decoder-stalled", "https", "stalled");
+        } else if (stalled === false && decoderStallDelivery) {
+          bounded(decoderStallDelivery, 600).then(() => session.report("decoder-resumed", "https"));
+          decoderStallDelivery = undefined;
         }
       },
     };
@@ -552,6 +562,7 @@ class MediaSession {
     if (event === "failure" || event === "unavailable") {
       this.failureDelivery = this.failureDelivery ? Promise.all([this.failureDelivery, delivery]) : delivery;
     }
+    return delivery;
   }
 
   release() {

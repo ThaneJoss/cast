@@ -178,7 +178,7 @@ function changeBuffer(buffer, signal, change) {
   });
 }
 
-export function playSegments(video, { url, token, mime, signal }, { onFailure, onEnded }) {
+export function playSegments(video, { url, token, mime, signal }, { onFailure, onEnded, onDecoderStall, onDecoderResume }) {
   const controller = new AbortController();
   const source = new MediaSource();
   const objectUrl = URL.createObjectURL(source);
@@ -191,6 +191,8 @@ export function playSegments(video, { url, token, mime, signal }, { onFailure, o
   let lastDecoded = 0;
   let lastTime = 0;
   let lastProgress = Date.now();
+  let lastMotion = lastProgress;
+  let wakeTarget;
   let networkErrorAt;
 
   function stop() {
@@ -232,19 +234,44 @@ export function playSegments(video, { url, token, mime, signal }, { onFailure, o
     }
   }
 
+  function bufferedAhead() {
+    const ranges = video.buffered;
+    for (let i = 0; i < (ranges?.length || 0); i++) {
+      if (ranges.start(i) <= video.currentTime && video.currentTime < ranges.end(i)) {
+        return ranges.end(i) - video.currentTime;
+      }
+    }
+    return 0;
+  }
+
   function checkPlayback() {
     const now = Date.now();
     bridgeGap();
     if (appended && video.paused) {
       // A viewer can wait as long as necessary for the browser's Play gesture.
-      lastProgress = now;
+      lastMotion = lastProgress = now;
       return;
     }
     const decoded = video.webkitDecodedFrameCount ?? video.getVideoPlaybackQuality?.().totalVideoFrames;
-    const progressed = decoded === undefined ? video.currentTime > lastTime + 0.02 : decoded > lastDecoded;
+    const clockAdvanced = video.currentTime > lastTime + 0.02;
+    const progressed = decoded === undefined ? clockAdvanced : decoded > lastDecoded;
+    if (clockAdvanced || progressed) lastMotion = now;
     if (progressed && video.videoWidth && video.readyState >= 2) {
       played = true;
       lastProgress = now;
+    }
+    if (wakeTarget !== undefined && clockAdvanced && progressed && !video.seeking && video.currentTime > wakeTarget + 0.04) {
+      wakeTarget = undefined;
+      onDecoderResume?.();
+    }
+    // Old Chromium can remain at HAVE_CURRENT_DATA with seconds of continuous
+    // media ahead. Wake the decoder once, only after both its frame count and
+    // its playback clock have stopped. Seeking isn't itself proof of recovery.
+    if (played && wakeTarget === undefined && now - lastMotion >= 800 &&
+        !video.paused && !video.seeking && video.readyState === 2 && bufferedAhead() >= 0.6) {
+      wakeTarget = video.currentTime + 0.1;
+      video.currentTime = wakeTarget;
+      onDecoderStall?.();
     }
     lastTime = video.currentTime;
     lastDecoded = decoded || 0;
@@ -301,7 +328,13 @@ export function playSegments(video, { url, token, mime, signal }, { onFailure, o
         }
       }
     }
-    if (!controller.signal.aborted) timer = setTimeout(poll, response?.status === 200 ? 800 : 550);
+    if (!controller.signal.aborted) {
+      let delay = response?.status === 200 ? 800 : 550;
+      if (response?.status === 204 && appended && !video.paused && Date.now() - lastProgress < 3_000 && bufferedAhead() < 1) {
+        delay = 240;
+      }
+      timer = setTimeout(poll, delay);
+    }
   }
 
   function open() {
@@ -320,7 +353,7 @@ export function playSegments(video, { url, token, mime, signal }, { onFailure, o
     source.addEventListener("sourceclose", decodeError);
     video.addEventListener("error", decodeError);
     video.addEventListener("waiting", bridgeGap);
-    watchdog = setInterval(checkPlayback, 500);
+    watchdog = setInterval(checkPlayback, 250);
     video.srcObject = null;
     video.src = objectUrl;
   }

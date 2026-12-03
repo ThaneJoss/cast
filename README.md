@@ -33,7 +33,7 @@ npm run build
 - `public/index.html` 直接提供首页和角色入口。Vite 将接收端打包为兼容 Chromium 75 的脚本。常规投屏由发送端上传一路 WebRTC 音视频，再由 SFU 转发。
 - `src/server/` 校验口令和会话权限、代办 SFU 信令。每个通道有独立的 Room Durable Object，Directory 维护在线目录。有接收端需要网页线路时，发送端才会把同一份共享内容编码成独立的短 WebM 片段。Room 在内存中保留最近数秒的片段，供已获准使用该线路的接收端读取，最后一位离开该线路时清空。片段不落盘，也不提供回放。
 - `SFU_APP_ID` 和 `SFU_APP_SECRET` 用于 SFU。已有部署应保留 `TURN_KEY_ID` 和 `TURN_KEY_SECRET` 两个 Worker secrets，供服务端撤销升级前签发的中继凭据。
-- 在 Workers Logs 中筛选 `message = viewer_experience`，按失败页上的排查编号 `seatId` 查看首帧耗时、线路、连接和解码状态。服务端从接收端获准加入起计时，15 秒仍未收到首帧确认时记录 `severity = critical`、`reason = first_frame_unconfirmed`。等待用户点击播放时暂停计时。客户端确认最终失败也会留下 `critical`，画面恢复后记录 `stage = recovered`。排查编号独立生成，日志不含口令、令牌、媒体内容或 SDP。
+- 在 Workers Logs 中筛选 `message = viewer_experience`，按失败页上的排查编号 `seatId` 查看首帧耗时、线路、连接和解码状态。服务端从接收端获准加入起计时，15 秒仍未收到首帧确认时记录 `severity = critical`、`reason = first_frame_unconfirmed`。等待用户点击播放时暂停计时。客户端确认最终失败也会留下 `critical`，画面恢复后记录 `stage = recovered`。`decoder-stalled` 和 `decoder-resumed` 用来定位已有缓冲时的解码停顿与恢复。排查编号独立生成，日志不含口令、令牌、媒体内容或 SDP。
 - `wrangler.jsonc` 定义生产 Worker `cast`、正式域名和运行时绑定。`exports` 沿用两个已有 SQLite 类 `Room`、`Directory`，分别对应 `ROOMS` 和 `DIRECTORY`。[Durable Object 类声明](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/)
 - 功能分支通过中文 PR 合入 `main`。GitHub Actions 运行 `npm test` 和 `npm run build`。合入 `main` 后，Cloudflare Workers Builds 自动发布到生产环境。[GitHub CI](https://github.com/ThaneJoss/github-ci)
 

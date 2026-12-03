@@ -249,3 +249,26 @@ test("renewed pictures on the same path can confirm one recovery after a termina
   await qa.report(picture);
   assert.deepEqual(qa.logs.map(log => log.stage), ["authorized", "first-frame", "unavailable", "recovered"]);
 });
+
+test("HTTPS decoder stall and resumption are bounded observations independent of first frame and terminal failure", async t => {
+  const qa = await setup(t);
+  const stalled = { event: "decoder-stalled", path: "https", reason: "stalled", step: "play" };
+  const resumed = { event: "decoder-resumed", path: "https", step: "play" };
+  assert.equal(await qa.report(stalled), 400);
+  assert.equal(await qa.report(resumed), 400);
+  await qa.call("fallback");
+  for (const invalid of [{ ...stalled, path: "webrtc" }, { ...stalled, reason: "decode" }, { ...resumed, reason: "stalled" }]) {
+    assert.equal(await qa.report(invalid), 400);
+  }
+  await qa.report(resumed); // No observed stall yet.
+  for (const report of [stalled, stalled, resumed, resumed, stalled]) assert.equal(await qa.report(report), 200);
+  assert.equal(qa.storage.alarmAt, start + 15_000);
+  qa.at(15_000);
+  await qa.alarm();
+  await qa.report({ event: "first-frame", path: "https" });
+  await qa.report({ event: "failure", path: "https", reason: "stalled" });
+  assert.deepEqual(qa.logs.map(log => [log.level, log.stage]), [
+    ["info", "authorized"], ["warn", "path-switch"], ["warn", "decoder-stalled"], ["info", "decoder-resumed"],
+    ["error", "watchdog"], ["info", "recovered"], ["error", "failure"],
+  ]);
+});

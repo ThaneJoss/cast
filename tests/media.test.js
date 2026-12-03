@@ -197,7 +197,7 @@ const trialRelay = { urls: ["turns:turn.example:443?transport=tcp"], username: "
 
 function setupReceiver(t, {
   iceServers, badOffer = false, dtlsState, relayDelay = 0, heartbeatError, noStats = false,
-  rejectKeepalive = false, leaveResponse, fallbackMime, fallbackResponse, answerResponse, diagnosticId, unavailableAck,
+  rejectKeepalive = false, leaveResponse, fallbackMime, fallbackResponse, answerResponse, diagnosticId, unavailableAck, decoderStallAck,
   sessionDescription = { type: "offer", sdp: "private offer" },
 } = {}) {
   const gatherStarted = Promise.withResolvers();
@@ -248,6 +248,7 @@ function setupReceiver(t, {
     if (path.endsWith("/fallback")) return fallbackResponse ?? Response.json({ ok: true, fallbackMime });
     if (path.endsWith("/answer") && answerResponse) return answerResponse;
     if (path.endsWith("/playback") && body.event === "unavailable" && unavailableAck) return unavailableAck;
+    if (path.endsWith("/playback") && body.event === "decoder-stalled" && decoderStallAck) return decoderStallAck;
     if (path === "/api/ice") return Response.json({ iceServers: [] });
     if (path.endsWith("/leave") && leaveResponse) {
       return new Promise((resolve, reject) => {
@@ -442,7 +443,8 @@ test("an authorized viewer can report real fullscreen and prove playback before 
     onAuthorized: authorized => {
       reporters = authorized;
       assert.deepEqual(Object.keys(reporters).sort(), [
-        "reportFallbackFailure", "reportFirstFrame", "reportFullscreen", "reportNeedsPlay", "reportNoFrame", "reportPlayRequested", "stop",
+        "reportDecoderStall", "reportFallbackFailure", "reportFirstFrame", "reportFullscreen",
+        "reportNeedsPlay", "reportNoFrame", "reportPlayRequested", "stop",
       ]);
       reporters.reportFullscreen();
     },
@@ -743,3 +745,32 @@ test("an early retry can await the original seat release while signaling is stil
   await new Promise(setImmediate);
   assert.equal(calls.at(-1).operation, "leave");
 });
+
+for (const finish of ["acknowledgement", "deadline", "leave"]) {
+  test(`HTTPS decoder recovery is ordered and does not block playback or departure: ${finish}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ack = Promise.withResolvers();
+    const { calls } = setupReceiver(t, { iceServers: [], sessionDescription: null,
+      fallbackMime: segmentMimes[0], decoderStallAck: ack.promise });
+    const session = await watchRoom("room", "1", {
+      onFallback() {},
+      onAuthorized: reports => reports.reportDecoderStall(true), // Still on the WebRTC path.
+    });
+    const events = () => calls.filter(c => c.body?.event?.startsWith("decoder-")).map(c => c.body);
+    session.reportDecoderStall(false);
+    session.reportDecoderStall(true);
+    session.reportDecoderStall(true);
+    session.reportDecoderStall(false);
+    session.reportDecoderStall(false);
+    await new Promise(setImmediate);
+    assert.deepEqual(events(), [{ event: "decoder-stalled", path: "https", step: "play", reason: "stalled" }]);
+    if (finish === "leave") assert.equal(await session.stop(), true);
+    if (finish === "acknowledgement") ack.resolve(Response.json({ ok: true }));
+    else t.mock.timers.tick(600);
+    await new Promise(setImmediate);
+    const expected = finish === "leave" ? [] : [{ event: "decoder-resumed", path: "https", step: "play" }];
+    assert.deepEqual(events().slice(1), expected);
+    ack.resolve(Response.json({ ok: true }));
+    await session.stop();
+  });
+}

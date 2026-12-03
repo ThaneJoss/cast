@@ -4,7 +4,8 @@ import { badRequest } from "./http.js";
 // candidate addresses and arbitrary client text have no representation here.
 const unavailableReasons = ["fallback_setup_failed", "rtc_exhausted"];
 const values = {
-  event: ["transport", "first-frame", "no-frame", "needs-play", "fullscreen", "failure", "path-switch", "play-requested", "unavailable"],
+  event: ["transport", "first-frame", "no-frame", "needs-play", "fullscreen", "failure", "path-switch", "play-requested", "unavailable",
+    "decoder-stalled", "decoder-resumed"],
   step: ["configure", "offer", "answer", "connect", "play"],
   path: ["webrtc", "https"],
   reason: ["ice_failed", "disconnected", "no_candidates", "first_frame_timeout", "sfu_unavailable",
@@ -20,6 +21,8 @@ const values = {
 export function playbackReport(input) {
   if (!values.event.includes(input?.event)) throw badRequest();
   if (input.event === "path-switch" && input.path !== "https") throw badRequest();
+  if (input.event === "decoder-stalled" && (input.path !== "https" || input.reason !== "stalled")) throw badRequest();
+  if (input.event === "decoder-resumed" && (input.path !== "https" || input.reason !== undefined)) throw badRequest();
   if (input.event === "unavailable") {
     if (input.path !== "webrtc" || !unavailableReasons.includes(input.reason)) throw badRequest();
   } else if (unavailableReasons.includes(input.reason)) {
@@ -98,6 +101,7 @@ export function recordPlayback(room, viewer, report, now) {
   // The alarm may be delayed until a viewer request wakes this object. An
   // autoplay prompt suspends the clock; a late first frame confirms recovery.
   const checked = event !== "needs-play" && checkPlayback(room, now, [viewer]);
+  if (event === "decoder-resumed" && !health.seen.includes("https:decoder-stalled")) return checked;
   if (event === "unavailable") {
     // A lost activation response can leave the server on HTTPS while the
     // receiver still sees WebRTC. A frame on HTTPS supersedes that old report.
@@ -146,6 +150,9 @@ export function recordPlayback(room, viewer, report, now) {
   let severity = "info";
   let stage = event;
   switch (event) {
+    case "decoder-stalled":
+      severity = "warning";
+      break;
     case "first-frame":
       health.awaitingRecovery = false;
       health.deadline = null;
