@@ -295,6 +295,9 @@ def check_ice_recovery(page, scenario):
     while not held_leaves and monotonic() < deadline:
         page.wait_for_timeout(25)
     assert len(held_leaves) == 1 and attempts == [LEGACY_CODE], operations
+    if scenario == "ice-drops-playing":
+        expect(page.locator('#viewer.waiting #connection-status[data-stage="releasing"]')).to_be_visible()
+        assert page.evaluate("originalViewer === document.fullscreenElement && !originalViewer.querySelector('video').srcObject")
     if scenario == "ice-exit":
         page.locator("#leave").tap()
         expect(page.get_by_role("button", name="旧通道")).to_be_visible()
