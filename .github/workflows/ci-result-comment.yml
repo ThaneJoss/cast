@@ -2,13 +2,13 @@ name: CI result comment
 'on':
   workflow_run:
     workflows: [CI]
-    types: [completed]
+    types: [in_progress, completed]
 permissions: {}
 jobs:
   report:
     permissions:
       actions: read
       pull-requests: write
-    uses: ThaneJoss/github-ci/.github/workflows/pr-comment.yml@4be1587dc726e64dae9de2b0ad933e4539807388
+    uses: ThaneJoss/github-ci/.github/workflows/pr-comment.yml@43cdde36748155c738f9600f83b998cf545c69c0
     with:
       ci-workflow-file: ci.yml
