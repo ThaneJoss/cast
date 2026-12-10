@@ -314,6 +314,7 @@ function joinForm(room, { error, codeToRetry, startedAt } = {}) {
     chromeReceiver.href = `intent://${location.host}${location.pathname}#receive#Intent;scheme=${location.protocol.slice(0, -1)};package=com.android.chrome;end`;
   }
   const retry = document.getElementById("retry-media");
+  const leave = document.getElementById("leave");
   const play = document.getElementById("play");
   const nativeFullscreen = typeof viewer.requestFullscreen === "function" && document.fullscreenEnabled !== false;
   let session;
@@ -333,6 +334,7 @@ function joinForm(room, { error, codeToRetry, startedAt } = {}) {
   let attemptedCode;
   let autoRetried = false;
   const repeatFailure = "重试后仍无法直连媒体服务器，请切换网络后重新连接。";
+  const unconfirmedRelease = "上一次媒体席位尚未确认释放。请先离开通道，稍后再加入。";
 
   function showControls() {
     viewer.classList.remove("quiet");
@@ -548,18 +550,18 @@ function joinForm(room, { error, codeToRetry, startedAt } = {}) {
     return true;
   }
 
-  function showFailure(reason) {
+  function showFailure(reason, canRetry = true) {
     failed = true;
     resetPlayer();
     viewer.classList.add("expanded");
     releaseNativeFullscreen();
-    retry.hidden = false;
+    retry.hidden = !canRetry;
     status.textContent = reason;
     if (reports?.diagnosticId) {
       incident.textContent = "排查编号 " + reports.diagnosticId;
       incident.hidden = false;
     }
-    retry.focus({ preventScroll: true });
+    (canRetry ? retry : leave).focus({ preventScroll: true });
   }
 
   async function sessionEnded(reason, code) {
@@ -571,8 +573,10 @@ function joinForm(room, { error, codeToRetry, startedAt } = {}) {
     if (code === "media_transport_failed" && !autoRetried && session) {
       const retried = await reconnect(session.stop());
       if (retried || signal.aborted) return;
+      showFailure(unconfirmedRelease, false);
+    } else {
+      showFailure(autoRetried && code === "media_transport_failed" ? repeatFailure : reason);
     }
-    showFailure(autoRetried && code === "media_transport_failed" ? repeatFailure : reason);
     try {
       const channels = await listRooms({ signal });
       if (!signal.aborted && !channels.some(channel => channel.id === room.id)) receiver("投屏已结束。");
@@ -604,6 +608,10 @@ function joinForm(room, { error, codeToRetry, startedAt } = {}) {
       if (cause.code === "MEDIA_TRANSPORT_FAILED" && !autoRetried) {
         // watchRoom releases its old SFU seat before allowing this retry.
         return reconnect(true);
+      }
+      if (cause.code === "MEDIA_SEAT_UNCONFIRMED") {
+        showFailure(unconfirmedRelease, false);
+        return;
       }
       if (cause.code === "BAD_PASSWORD") {
         joinForm(room, { error: cause });
@@ -671,7 +679,7 @@ function joinForm(room, { error, codeToRetry, startedAt } = {}) {
     video.srcObject = null;
   }, { once: true });
   document.getElementById("return-list").onclick = () => receiver();
-  document.getElementById("leave").onclick = () => receiver();
+  leave.onclick = () => receiver();
   full.onclick = () => {
     if (document.fullscreenElement === viewer) document.exitFullscreen().catch(() => {});
     else if (nativeFullscreen) {
@@ -693,7 +701,10 @@ function joinForm(room, { error, codeToRetry, startedAt } = {}) {
     status.textContent = "正在重新连接…";
     // A playback error can offer a retry while watchRoom is still negotiating.
     const stop = session?.stop ?? reports?.stop;
-    await stop?.();
+    if (stop && !await stop()) {
+      if (!signal.aborted) showFailure(unconfirmedRelease, false);
+      return;
+    }
     if (!signal.aborted) joinForm(room, { codeToRetry: attemptedCode, startedAt: retryStartedAt });
   };
   field.oninput = () => {

@@ -27,7 +27,7 @@ export const receiverAnswer = {
 
 // Simulate only Cloudflare's authenticated HTTP boundary. Routing, password checks,
 // durable storage, viewer reservations and cleanup run in the real Workers runtime.
-export function createApp(t, { turn } = {}) {
+export function createApp(t, { turn, closeStatus } = {}) {
   const calls = [];
   const sessions = new Map();
   const fixtureErrors = [];
@@ -64,7 +64,9 @@ export function createApp(t, { turn } = {}) {
     }
     const tracks = sessions.get(id);
     assert.ok(tracks, "unknown session");
-    if (request.method === "GET" && !action) return Response.json({ tracks });
+    if (request.method === "GET" && !action) {
+      return Response.json({ tracks: tracks.map(track => ({ ...track, status: "active" })) });
+    }
     if (action === "renegotiate") {
       assert.equal(request.method, "PUT");
       assert.deepEqual(payload.sessionDescription, receiverAnswer);
@@ -73,6 +75,8 @@ export function createApp(t, { turn } = {}) {
     if (action === "tracks/close") {
       assert.equal(request.method, "PUT");
       assert.equal(payload.force, true);
+      const status = closeStatus?.(id);
+      if (status) return Response.json({ errorCode: "internal_error" }, { status });
       const mids = payload.tracks.map((track) => track.mid);
       sessions.set(id, tracks.filter((track) => !mids.includes(track.mid)));
       return Response.json({ tracks: payload.tracks, requiresImmediateRenegotiation: false });

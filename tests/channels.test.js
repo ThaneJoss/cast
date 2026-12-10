@@ -41,6 +41,7 @@ test("a room is discoverable only after publication, and the directory carries n
 
   const leave = await app.request(path + "/leave", { token: room.token, body: {} });
   assert.equal(leave.status, 200);
+  assert.deepEqual(leave.body, { ok: true });
   assert.deepEqual((await app.request("channels")).body.channels, []);
   assert.equal((await app.request(path + "/heartbeat", { token, body: {} })).status, 404);
   assert.equal((await app.request(path + "/join", { body: { password: room.password } })).status, 404);
@@ -64,6 +65,35 @@ test("simultaneous viewers reserve at most five slots and a departed viewer free
   assert.equal((await join()).status, 409);
   await app.request(path + "/leave", { body: {}, token: room.token });
 });
+
+for (const closeFailure of [502, 504]) {
+  test("a viewer leave does not free its media seat after SFU close returns " + closeFailure, async (t) => {
+    let pendingSession;
+    const app = createApp(t, { closeStatus: id => id === pendingSession ? closeFailure : undefined });
+    const room = await app.startRoom();
+    const path = "channels/" + room.id;
+    const join = () => app.request(path + "/join", { body: { password: room.password } });
+    const leave = token => app.request(path + "/leave", { body: {}, token });
+    const viewers = [];
+    for (let i = 0; i < 5; i++) {
+      const viewer = await join();
+      assert.equal(viewer.status, 200);
+      viewers.push(viewer.body.token);
+      if (i === 0) pendingSession = app.calls.findLast(call => call.action === "tracks/new").id;
+    }
+
+    assert.deepEqual(await leave(viewers[0]), { status: 200, body: { ok: true, mediaSeatReleased: false } });
+    assert.ok(app.sessions.get(pendingSession).length > 0);
+    const denied = await join();
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.code, "CHANNEL_FULL");
+
+    assert.deepEqual(await leave(viewers[1]), { status: 200, body: { ok: true, mediaSeatReleased: true } });
+    assert.equal((await join()).status, 200);
+    assert.equal((await join()).body.code, "CHANNEL_FULL");
+    assert.ok(app.sessions.get(pendingSession).length > 0);
+  });
+}
 
 test("a failed subscription releases its reservation and existing viewers keep their slots", async (t) => {
   const app = createApp(t);
@@ -339,15 +369,16 @@ test("pre-upgrade grants are revoked on viewer and publisher departure, with dur
       method: "POST", headers: { Authorization: "Bearer " + token }, body: "{}",
     }));
     assert.equal(response.status, 200);
+    return response.json();
   }
   const firstRevoke = "/v1/turn/keys/fixture-turn/credentials/first-fixture/revoke";
   const secondRevoke = "/v1/turn/keys/fixture-turn/credentials/second-fixture/revoke";
-  await leave(viewerToken);
+  assert.deepEqual(await leave(viewerToken), { ok: true, mediaSeatReleased: true });
   assert.deepEqual(requests, [firstRevoke]);
   assert.equal(record.viewers.length, 1);
   assert.deepEqual(record.cleanup[0].turnGrant, firstGrant);
 
-  await leave(publisherToken);
+  assert.deepEqual(await leave(publisherToken), { ok: true });
   assert.deepEqual(requests, [firstRevoke, secondRevoke]);
   assert.equal(record.publisher, null);
   assert.equal(record.cleanup.length, 1);
