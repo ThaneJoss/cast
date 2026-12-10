@@ -147,7 +147,7 @@ export async function watchRoom(id, password, options = {}) {
   const unsupported = () => new Error("当前浏览器不支持实时视频，请使用支持 WebRTC 的浏览器打开。");
   if (!hasRTC && !supportsFallback) throw unsupported();
   const stream = hasRTC ? new MediaStream() : null;
-  const session = new MediaSession(stream, options);
+  const session = new MediaSession(stream, { ...options, viewer: true });
   try {
     session.startViewerClock(startedAt, options);
     options.onProgress?.("authorizing", "正在验证观看口令…");
@@ -335,10 +335,11 @@ async function unlessAborted(operation, signal) {
 
 // One browser connection owns its tracks, server lease and shutdown listeners.
 class MediaSession {
-  constructor(stream, { onEnd, signal, lastAttempt = false }) {
+  constructor(stream, { onEnd, signal, lastAttempt = false, viewer = false }) {
     this.stream = stream;
     this.onEnd = onEnd;
     this.lastAttempt = lastAttempt;
+    this.viewer = viewer;
     this.controller = new AbortController();
     this.signal = this.controller.signal;
     this.rtc = new AbortController();
@@ -640,8 +641,8 @@ class MediaSession {
       const leave = () => request(`${this.channelPath}/leave`, {
         token: this.token, body: {}, keepalive: true,
       }).then(
-        result => result.ok === true,
-        error => error.status === 404 && error.code === "CHANNEL_GONE",
+        result => result.ok === true && (!this.viewer || result.mediaSeatReleased === true),
+        error => !this.viewer && error.status === 404 && error.code === "CHANNEL_GONE",
       );
       // A failed connection can free the seat before the diagnostic reaches the
       // server. Give it a bounded head start; local capture and playback stop now.
@@ -697,7 +698,11 @@ class MediaSession {
       const confirmed = await unlessAborted(released, signal);
       if (signal?.aborted) throw signal.reason ?? abortError();
       // A second subscription must never use another seat while cleanup is uncertain.
-      if (!confirmed) throw new Error(cause.message, { cause });
+      if (!confirmed) {
+        const error = new Error(cause.message, { cause });
+        error.code = "MEDIA_SEAT_UNCONFIRMED";
+        throw error;
+      }
     }
     throw cause;
   }

@@ -251,7 +251,8 @@ function setupReceiver(t, {
     if (path.endsWith("/playback") && body.event === "unavailable" && unavailableAck) return unavailableAck;
     if (path.endsWith("/playback") && body.event === "decoder-stalled" && decoderStallAck) return decoderStallAck;
     if (path === "/api/ice") return Response.json({ iceServers: [] });
-    if (path.endsWith("/leave") && leaveResponse) {
+    if (path.endsWith("/leave")) {
+      if (!leaveResponse) return Response.json({ ok: true, mediaSeatReleased: true });
       return new Promise((resolve, reject) => {
         init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
         leaveResponse.then(resolve, reject);
@@ -359,7 +360,7 @@ test("an unreachable relay can fall back to a gathered direct route", async (t) 
   await session.stop();
 });
 
-test("failed DTLS overrides received RTP and becomes retryable once leave is acknowledged", async (t) => {
+test("failed DTLS overrides received RTP and becomes retryable once the media seat is released", async (t) => {
   const leave = Promise.withResolvers();
   const { calls } = setupReceiver(t, { iceServers: [], dtlsState: "failed", leaveResponse: leave.promise });
   let failure;
@@ -371,7 +372,7 @@ test("failed DTLS overrides received RTP and becomes retryable once leave is ack
   await new Promise(setImmediate);
   assert.equal(calls.at(-1).operation, "leave");
   assert.equal(failure, undefined);
-  leave.resolve(Response.json({ ok: true }));
+  leave.resolve(Response.json({ ok: true, mediaSeatReleased: true }));
   await watching;
   assert.equal(failure.code, "MEDIA_TRANSPORT_FAILED");
   assert.match(failure.message, /媒体安全连接未能建立/);
@@ -380,7 +381,8 @@ test("failed DTLS overrides received RTP and becomes retryable once leave is ack
   assert.equal(reports[1].body.step, "connect");
 });
 
-for (const outcome of ["confirmed", "unconfirmed", "cancelled"]) {
+for (const outcome of ["confirmed", "still closing", "legacy acknowledgement", "invalid confirmation",
+  "channel gone", "timeout", "cancelled"]) {
   test(`initial connection timeout with ${outcome} cleanup`, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const leave = Promise.withResolvers();
@@ -394,20 +396,28 @@ for (const outcome of ["confirmed", "unconfirmed", "cancelled"]) {
     assert.equal(calls.at(-1).operation, "leave");
     assert.deepEqual(onProgress.mock.calls.at(-1).arguments, ["releasing", "正在结束上一次媒体连接…"]);
     if (outcome === "cancelled") cancel.abort();
-    if (outcome === "unconfirmed") t.mock.timers.tick(15_000);
+    if (outcome === "timeout") t.mock.timers.tick(15_000);
     if (outcome === "confirmed") {
       // SFU track closure and verification can legitimately take over 5 seconds.
       t.mock.timers.tick(13_000);
       await new Promise(setImmediate);
+      leave.resolve(Response.json({ ok: true, mediaSeatReleased: true }));
+    } else if (outcome === "still closing") {
+      leave.resolve(Response.json({ ok: true, mediaSeatReleased: false }));
+    } else if (outcome === "legacy acknowledgement") {
       leave.resolve(Response.json({ ok: true }));
+    } else if (outcome === "invalid confirmation") {
+      leave.resolve(Response.json({ ok: true, mediaSeatReleased: "true" }));
+    } else if (outcome === "channel gone") {
+      leave.resolve(Response.json({ code: "CHANNEL_GONE" }, { status: 404 }));
     }
     const error = await watching;
     if (outcome === "cancelled") assert.equal(error.name, "AbortError");
     else {
       assert.match(error.message, /视频网络连接超时/);
-      assert.equal(error.code, outcome === "confirmed" ? "MEDIA_TRANSPORT_FAILED" : undefined);
+      assert.equal(error.code, outcome === "confirmed" ? "MEDIA_TRANSPORT_FAILED" : "MEDIA_SEAT_UNCONFIRMED");
     }
-    leave.resolve(Response.json({ ok: true }));
+    leave.resolve(Response.json({ ok: true, mediaSeatReleased: true }));
   });
 }
 
@@ -737,7 +747,7 @@ test("an early retry can await the original seat release while signaling is stil
   await assert.rejects(watching, { name: "AbortError" });
   assert.equal(confirmed, undefined);
   assert.equal(calls.filter(c => c.operation === "leave").length, 1);
-  leave.resolve(Response.json({ ok: true }));
+  leave.resolve(Response.json({ ok: true, mediaSeatReleased: true }));
   assert.equal(await released, true);
   answer.resolve(Response.json({ ok: true }));
   await new Promise(setImmediate);

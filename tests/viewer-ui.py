@@ -42,6 +42,10 @@ Element.prototype.requestFullscreen = function(options) {
     return nativeFullscreen.call(this, options);
 };
 if (scenario === 'unsupported') Element.prototype.requestFullscreen = undefined;
+if (scenario === 'ice-manual') {
+    HTMLMediaElement.prototype.play = () =>
+        Promise.reject(new DOMException('Fixture cannot play media', 'NotSupportedError'));
+}
 const pendingRequests = window.pendingRequests = [];
 window.connectionCount = 0;
 
@@ -52,11 +56,11 @@ window.RTCPeerConnection = class extends EventTarget {
         window.viewerPC = this;
         connectionCount++;
         if (scenario === 'https-cold' ||
-            (scenario.startsWith('ice-') && scenario !== 'ice-drops-playing' &&
+            (scenario.startsWith('ice-') && !scenario.endsWith('-playing') &&
              (scenario !== 'ice-recovers' || connectionCount === 1))) {
             this.connectionState = 'connecting';
             this.iceConnectionState = 'checking';
-            return;
+            if (scenario !== 'ice-manual') return;
         }
         // Let the joining tap's real activation expire before delivering media.
         if (scenario === 'expired') await new Promise(resolve => setTimeout(resolve, 6100));
@@ -117,6 +121,8 @@ def open_room(page, scenario, check_auth=False, webm=False):
             operations.append((action, seat))
             if scenario.startswith("ice-") and action == "leave" and seat == "fixture-1":
                 held_leaves.append(route)
+            elif action == "leave":
+                route.fulfill(json={"ok": True, "mediaSeatReleased": True})
             else:
                 route.fulfill(json={"ok": True})
         else:
@@ -276,6 +282,36 @@ def check_failed_request(page, scenario):
     assert not errors, errors
 
 
+def wait_for_held_leave(page, held_leaves):
+    deadline = monotonic() + 5
+    while not held_leaves and monotonic() < deadline:
+        page.wait_for_timeout(25)
+    assert len(held_leaves) == 1, held_leaves
+    return held_leaves[0]
+
+
+def check_manual_retry(page):
+    attempts, _, errors, operations, held_leaves = open_room(page, "ice-manual")
+    page.locator("#join-code").fill(LEGACY_CODE)
+    page.get_by_role("button", name="全屏观看").tap()
+    retry = page.locator("#retry-media")
+    expect(retry).to_be_visible()
+    assert not held_leaves and attempts == [LEGACY_CODE], operations
+
+    retry.tap()
+    leave = wait_for_held_leave(page, held_leaves)
+    expect(retry).to_be_disabled()
+    assert attempts == [LEGACY_CODE], operations
+    leave.fulfill(json={"ok": True, "mediaSeatReleased": False})
+    expect(page.locator("#connection-status")).to_have_text(
+        "上一次媒体席位尚未确认释放。请先离开通道，稍后再加入。")
+    expect(retry).to_be_hidden()
+    expect(page.locator("#leave")).to_be_visible()
+    page.clock.fast_forward(60000)
+    assert attempts == [LEGACY_CODE] and operations.count(("leave", "fixture-1")) == 1, operations
+    assert not errors, errors
+
+
 def check_ice_recovery(page, scenario):
     attempts, _, errors, operations, held_leaves = open_room(page, scenario)
     code = "incorrect" if scenario == "ice-wrong-code" else LEGACY_CODE
@@ -287,7 +323,8 @@ def check_ice_recovery(page, scenario):
         assert attempts == [code] and operations == [("join", "fixture-1")] and not errors
         return
     connecting = page.locator('#connection-status[data-stage="connecting"]')
-    if scenario == "ice-drops-playing":
+    playing = scenario.endswith("-playing")
+    if playing:
         with page.expect_response("**/heartbeat", timeout=12000):
             wait_for_video(page)
         page.evaluate("window.originalViewer = document.getElementById('viewer')")
@@ -300,18 +337,22 @@ def check_ice_recovery(page, scenario):
     }"""
     page.evaluate(fail_ice)
     # Keep the first leave unanswered so merely sending it cannot unlock a seat.
-    deadline = monotonic() + 5
-    while not held_leaves and monotonic() < deadline:
-        page.wait_for_timeout(25)
-    assert len(held_leaves) == 1 and attempts == [LEGACY_CODE], operations
-    if scenario == "ice-drops-playing":
+    leave = wait_for_held_leave(page, held_leaves)
+    assert attempts == [LEGACY_CODE], operations
+    if playing:
         expect(page.locator('#viewer.waiting #connection-status[data-stage="releasing"]')).to_be_visible()
         assert page.evaluate("originalViewer === document.fullscreenElement && !originalViewer.querySelector('video').srcObject")
     if scenario == "ice-exit":
         page.locator("#leave").tap()
         expect(page.get_by_role("button", name="旧通道")).to_be_visible()
-    held_leaves[0].fulfill(status=503 if scenario == "ice-no-release" else 200,
-                           json={"ok": scenario != "ice-no-release"})
+    unavailable = scenario == "ice-no-release"
+    pending = scenario.startswith("ice-pending")
+    legacy = scenario.startswith("ice-legacy")
+    confirmed = not (unavailable or pending or legacy)
+    reply = {"ok": not unavailable}
+    if not (legacy or unavailable):
+        reply["mediaSeatReleased"] = confirmed
+    leave.fulfill(status=503 if unavailable else 200, json=reply)
     if scenario in ("ice-recovers", "ice-drops-playing"):
         with page.expect_response("**/heartbeat", timeout=12000):
             wait_for_video(page)
@@ -324,8 +365,11 @@ def check_ice_recovery(page, scenario):
         page.locator("#leave").tap()
         expect(page.get_by_role("button", name="旧通道")).to_be_visible()
         assert ("heartbeat", "fixture-2") in operations and ("leave", "fixture-2") in operations, operations
-    elif scenario == "ice-no-release":
-        expect(page.locator("#retry-media")).to_be_visible()
+    elif not confirmed:
+        expect(page.locator("#connection-status")).to_have_text(
+            "上一次媒体席位尚未确认释放。请先离开通道，稍后再加入。")
+        expect(page.locator("#retry-media")).to_be_hidden()
+        expect(page.locator("#leave")).to_be_visible()
     elif scenario == "ice-fails":
         with page.expect_request("**/leave"):
             page.wait_for_function("connectionCount === 2 && viewerPC.iceConnectionState === 'checking'")
@@ -334,8 +378,14 @@ def check_ice_recovery(page, scenario):
         expect(page.locator("#retry-media")).to_be_visible()
     # Age past the connection and heartbeat deadlines to catch delayed retries.
     page.clock.fast_forward(60000)
-    if scenario in ("ice-exit", "ice-no-release"):
-        assert attempts == [LEGACY_CODE] and ("heartbeat", "fixture-1") not in operations
+    if scenario == "ice-exit" or not confirmed:
+        assert attempts == [LEGACY_CODE], operations
+        assert operations.count(("leave", "fixture-1")) == 1, operations
+        if not playing:
+            assert ("heartbeat", "fixture-1") not in operations, operations
+        if not confirmed:
+            page.locator("#leave").tap()
+            expect(page.get_by_role("button", name="旧通道")).to_be_visible()
     else:
         assert attempts == [LEGACY_CODE, LEGACY_CODE], operations
         assert operations.index(("leave", "fixture-1")) < operations.index(("join", "fixture-2")), operations
@@ -350,7 +400,9 @@ if __name__ == "__main__":
             assert (ASSETS / "app.js").is_file(), "Run npm run build before the receiver test"
             for scenario in ("native", "expired", "reject", "pending", "unsupported",
                              "ice-recovers", "ice-drops-playing", "ice-fails", "ice-exit",
-                             "ice-no-release", "ice-wrong-code"):
+                             "ice-no-release", "ice-wrong-code", "ice-pending-initial",
+                             "ice-pending-playing", "ice-legacy-initial", "ice-legacy-playing",
+                             "ice-manual"):
                 # Select the embedded Android recovery UI while the local
                 # Chromium still provides the gesture, rendering and full screen.
                 user_agent = None
@@ -364,7 +416,10 @@ if __name__ == "__main__":
                         check_expired_activation(page)
                     elif scenario.startswith("ice-"):
                         page.clock.install()
-                        check_ice_recovery(page, scenario)
+                        if scenario == "ice-manual":
+                            check_manual_retry(page)
+                        else:
+                            check_ice_recovery(page, scenario)
                     else:
                         check_failed_request(page, scenario)
                 finally:

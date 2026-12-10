@@ -217,11 +217,18 @@ export class Room {
         await this.save(room);
         return json({ ok: true });
       }
-      case "leave":
-        if (isPublisher) endRoom(room);
-        else removeViewer(room, participant);
+      case "leave": {
+        if (isPublisher) {
+          endRoom(room);
+          await this.flush(room);
+          return json({ ok: true });
+        }
+        const cleanup = removeViewer(room, participant);
         await this.flush(room);
-        return json({ ok: true });
+        // Acknowledging departure does not release a seat while its SFU
+        // tracks are still in the cleanup outbox. TURN can be retried separately.
+        return json({ ok: true, mediaSeatReleased: !cleanup || cleanup.mediaClosed === true });
+      }
       default:
         throw gone();
     }
@@ -454,11 +461,13 @@ function randomPassword() {
 
 function enqueueClose(room, participant, viewer) {
   if (!participant.sessionId && !participant.turnGrant) return;
-  room.cleanup.push({
+  const item = {
     sessionId: participant.sessionId, tracks: participant.tracks,
     turnGrant: participant.turnGrant ?? null,
     nextTry: Date.now(), failures: 0, viewer, ...(!participant.sessionId && { mediaClosed: true }),
-  });
+  };
+  room.cleanup.push(item);
+  return item;
 }
 
 async function bearerKey(request) {
@@ -468,9 +477,10 @@ async function bearerKey(request) {
 }
 
 function removeViewer(room, viewer) {
-  enqueueClose(room, viewer, true);
+  const cleanup = enqueueClose(room, viewer, true);
   room.viewers.splice(room.viewers.indexOf(viewer), 1);
   room.directorySync = Date.now();
+  return cleanup;
 }
 
 function endRoom(room) {
