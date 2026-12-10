@@ -1,7 +1,11 @@
+import { canPlaySegments, publishSegments, recordingMime, segmentMimes } from "./http-media.js";
+import { FALLBACK_AFTER_MS, FIRST_FRAME_DEADLINE_MS } from "../startup-timing.js";
+
 const apiRoot = "/api/channels";
 const abortError = () => new DOMException("操作已取消", "AbortError");
+const startupByView = new WeakMap();
 
-async function request(path, { body, token, signal, keepalive = false } = {}) {
+async function request(path, { body, token, signal, keepalive = false, timeoutMs = 15_000 } = {}) {
   if (signal?.aborted) throw signal.reason ?? abortError();
   // Android WebView 75 supports AbortController but lacks AbortSignal.any and timeout.
   const controller = new AbortController();
@@ -11,20 +15,26 @@ async function request(path, { body, token, signal, keepalive = false } = {}) {
   const timeout = setTimeout(() => {
     timedOut = true;
     cancel();
-  }, 15_000);
+  }, timeoutMs);
   let response;
   let data;
   try {
-    response = await fetch(path, {
+    const init = {
       method: body === undefined ? "GET" : "POST",
       headers: {
         ...(body !== undefined && { "Content-Type": "application/json" }),
         ...(token && { Authorization: `Bearer ${token}` }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      // Chromium 75 rejects keepalive JSON with the default CORS mode, even on this origin.
+      mode: "same-origin",
       cache: "no-store",
       keepalive,
       signal: controller.signal,
+    };
+    response = await fetch(path, init).catch(error => {
+      if (!keepalive || controller.signal.aborted || document.visibilityState !== "visible") throw error;
+      return fetch(path, { ...init, keepalive: false });
     });
     data = await response.json().catch(() => null);
   } catch {
@@ -90,7 +100,9 @@ export async function publishScreen(stream, options = {}) {
       return pc.addTransceiver(track, init);
     });
     const description = await session.localDescription(await pc.createOffer());
+    const mime = recordingMime(stream);
     const room = await session.allocate(apiRoot, {
+      fallbackMime: mime || undefined,
       name: options.name?.trim() || undefined,
       password: options.password || undefined,
       sessionDescription: description,
@@ -98,63 +110,133 @@ export async function publishScreen(stream, options = {}) {
     });
     await pc.setRemoteDescription(room.sessionDescription);
     await session.waitForConnection();
-    await session.call("ready", {});
-    session.startHeartbeats();
+    const updateDemand = state => {
+      if (!mime || session.signal.aborted || typeof state.fallbackDemand !== "boolean") return;
+      session.fallbackDemand = state.fallbackDemand;
+      if (state.fallbackDemand === true && !session.stopRecording) {
+        try {
+          session.stopRecording = publishSegments(stream, mime, {
+            url: session.channelPath, token: session.token, signal: session.signal,
+          });
+        } catch {
+          // Recorder availability can change while the SFU publication is live.
+        }
+      } else if (state.fallbackDemand === false && session.stopRecording) {
+        session.stopRecording();
+        session.stopRecording = null;
+      }
+    };
+    const ready = await session.call("ready", {});
+    updateDemand(ready);
+    if (mime && ready.demandWatch === true) session.watchDemand(updateDemand);
+    session.startHeartbeats(mime && typeof ready.fallbackDemand === "boolean" ? 4_000 : 8_000, state => {
+      if (!session.watchingDemand) updateDemand(state);
+    });
+    session.active = true;
     return { id: room.id, name: room.name, password: room.password, stop: session.stop };
   } catch (error) {
-    session.failSetup(error);
+    return session.failSetup(error);
   }
 }
 
 export async function watchRoom(id, password, options = {}) {
-  if (typeof MediaStream !== "function" || typeof RTCPeerConnection !== "function") {
-    throw new Error("当前浏览器不支持实时视频，请使用支持 WebRTC 的浏览器打开。");
-  }
-  const stream = new MediaStream();
+  const now = performance.now();
+  const startedAt = Number.isFinite(options.startedAt) ? Math.min(options.startedAt, now) : now;
+  const hasRTC = typeof MediaStream === "function" && typeof RTCPeerConnection === "function";
+  const supportsFallback = typeof options.onFallback === "function" && segmentMimes.some(canPlaySegments);
+  const unsupported = () => new Error("当前浏览器不支持实时视频，请使用支持 WebRTC 的浏览器打开。");
+  if (!hasRTC && !supportsFallback) throw unsupported();
+  const stream = hasRTC ? new MediaStream() : null;
   const session = new MediaSession(stream, options);
   try {
+    session.startViewerClock(startedAt, options);
     options.onProgress?.("authorizing", "正在验证观看口令…");
-    const subscription = await session.allocate(`${apiRoot}/${encodeURIComponent(id)}/join`, { password }, id);
+    const subscription = await session.allocate(`${apiRoot}/${encodeURIComponent(id)}/join`, {
+      password, supportsFallback: supportsFallback || undefined, fastStart: supportsFallback || undefined,
+    }, id);
     session.playbackStep = "configure";
-    // The UI can already be fullscreen. Give it the diagnostic methods as soon
-    // as the server authorizes this seat, including for connections that fail.
+    session.checkStartupDeadline();
+    let decoderStallDelivery;
     const reporters = {
-      reportFirstFrame: () => {
+      stop: session.stop,
+      reportFirstFrame(path = session.path) {
+        if (session.signal.aborted || path !== session.path || path === "switching") return;
+        // A backgrounded tab may run this callback before its overdue timer.
+        session.checkStartupDeadline();
+        session.startup.shown = true;
         session.renderedFrame = true;
-        session.report("first-frame");
+        clearTimeout(session.frameTimer);
+        clearTimeout(session.startupTimer);
+        session.report("first-frame", path);
       },
       reportNoFrame: () => session.report("no-frame"),
       reportFullscreen: () => session.report("fullscreen"),
-      reportNeedsPlay: () => session.report("needs-play"),
+      reportNeedsPlay(path = session.path) {
+        if (path !== session.path || path === "switching" || session.needsPlay) return;
+        session.needsPlay = true;
+        session.report("needs-play", path);
+      },
+      reportPlayRequested(path = session.path) {
+        if (path !== session.path || !session.needsPlay) return;
+        session.needsPlay = false;
+        session.report("play-requested", path);
+      },
+      reportFallbackFailure(reason) {
+        const reasons = { startup_timeout: "stalled", stalled: "stalled", decode: "decode", network: "download" };
+        if (session.path === "https" && Object.prototype.hasOwnProperty.call(reasons, reason)) {
+          session.report("failure", "https", reasons[reason]);
+        }
+      },
+      reportDecoderStall(stalled) {
+        if (session.path !== "https") return;
+        if (stalled === true) {
+          decoderStallDelivery ??= session.report("decoder-stalled", "https", "stalled");
+        } else if (stalled === false && decoderStallDelivery) {
+          bounded(decoderStallDelivery, 600).then(() => session.report("decoder-resumed", "https"));
+          decoderStallDelivery = undefined;
+        }
+      },
     };
+    const { diagnosticId } = subscription;
+    if (typeof diagnosticId === "string" && diagnosticId !== subscription.token &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(diagnosticId)) {
+      reporters.diagnosticId = diagnosticId;
+    }
+    if (supportsFallback && canPlaySegments(subscription.fallbackMime)) {
+      session.enableFallback(subscription.fallbackMime, options);
+    }
     options.onAuthorized?.(reporters);
-    options.onProgress?.("negotiating", "正在协商音视频连接…");
-    const pc = await session.createConnection(subscription.iceServers);
-    session.listen(pc, "track", ({ track }) => {
-      stream.addTrack(track);
-      if (track.kind === "video") {
-        session.watchVideo(track, "视频轨道已停止传输。");
-        // Attach immediately: some WebViews receive frames before their aggregate
-        // connectionState changes. Only the authenticated offer can create this track.
-        options.onStream?.(stream);
-      }
-    });
-    session.playbackStep = "offer";
-    await pc.setRemoteDescription(subscription.sessionDescription);
-    session.playbackStep = "answer";
-    options.onProgress?.("gathering", "正在查找可用的网络线路…");
-    const answer = await session.localDescription(await pc.createAnswer());
-    await session.call("answer", { sessionDescription: answer });
-    session.playbackStep = "connect";
-    options.onProgress?.("connecting", "正在连接视频网络…");
-    await session.waitForConnection();
-    session.report("transport");
-    session.playbackStep = "play";
-    options.onProgress?.("waiting-video", "视频网络已连接，正在等待画面…");
-    await session.waitForState(["track"], () => stream.getVideoTracks().length > 0,
-      8_000, "视频网络已连接，但未收到视频轨道。");
+    session.checkOpen();
+    const probe = options.routeProbe?.status(subscription.iceServers);
+    if (session.startFallback && (!hasRTC || !subscription.sessionDescription || probe === "unsupported" || probe === "no-candidates")) {
+      const reason = !hasRTC || probe === "unsupported" ? "unsupported" :
+        probe === "no-candidates" ? "no_candidates" : "sfu_unavailable";
+      session.startFallback(reason);
+      await unlessAborted(session.fallbackReady, session.signal);
+    } else {
+      if (!hasRTC) throw unsupported();
+      if (!subscription.sessionDescription) throw new Error("实时视频连接不可用，当前设备无法播放此通道的备用视频格式。");
+      session.recoverStartup = () => {
+        if (session.recoveryAttempted || session.startup.shown || session.signal.aborted || session.path !== "webrtc") return;
+        session.recoveryAttempted = true;
+        if (session.startFallback) session.startFallback("first_frame_timeout");
+        else options.onProgress?.("recovering", "此通道只有实时线路，正在尝试恢复连接。");
+      };
+      if (session.frameDue || performance.now() - startedAt >= FALLBACK_AFTER_MS) session.recoverStartup();
+      const negotiate = (session.path === "webrtc" ? negotiateViewer(session, subscription, options) : session.fallbackReady).catch(error => {
+        session.checkOpen();
+        if (session.path !== "webrtc") return session.fallbackReady;
+        if (session.startFallback && error.name !== "AbortError" && ![401, 403, 404, 410, 429].includes(error.status)) {
+          session.startFallback(error.transportReason || (error.status >= 500 ? "sfu_unavailable" : "unsupported"));
+          return session.fallbackReady;
+        }
+        throw error;
+      });
+      await unlessAborted(session.fallbackReady ? Promise.race([negotiate, session.fallbackReady]) : negotiate, session.signal);
+    }
     session.startHeartbeats();
-    return { stream, stop: session.stop, ...reporters };
+    session.active = true;
+    return { stream, get transport() { return session.path; }, ...reporters };
   } catch (error) {
     const messages = {
       configure: "接收设备无法配置实时视频网络。",
@@ -162,11 +244,46 @@ export async function watchRoom(id, password, options = {}) {
       answer: "接收设备无法完成音视频协商。",
       connect: "无法连接视频网络，请检查网络后重试。",
     };
-    if (session.playbackStep && error.name !== "AbortError" && !/[\u3400-\u9fff]/.test(error.message)) {
-      session.failSetup(new Error(messages[session.playbackStep] || "无法开始播放。", { cause: error }));
+    if (session.playbackStep && !error.status && error.name !== "AbortError" && !/[㐀-鿿]/.test(error.message)) {
+      error = new Error(messages[session.playbackStep] || "无法开始播放。", { cause: error });
     }
-    session.failSetup(error);
+    return session.failSetup(error, options);
   }
+}
+
+async function negotiateViewer(session, subscription, options) {
+  options.onProgress?.("negotiating", "正在协商音视频连接…");
+  const pc = await session.createConnection(subscription.iceServers, options.routeProbe);
+  session.checkRTC();
+  session.listen(pc, "track", ({ track }) => {
+    if (session.path !== "webrtc" || session.signal.aborted) return;
+    session.stream.addTrack(track);
+    if (track.kind === "video") {
+      session.watchVideo(track, "视频轨道已停止传输。");
+      options.onStream?.(session.stream);
+    }
+  });
+  session.playbackStep = "offer";
+  await pc.setRemoteDescription(subscription.sessionDescription);
+  session.checkRTC();
+  session.playbackStep = "answer";
+  options.onProgress?.("gathering", "正在查找可用的网络线路…");
+  const answer = await session.localDescription(await pc.createAnswer());
+  session.checkRTC();
+  await session.call("answer", { sessionDescription: answer }, session.rtc.signal);
+  session.checkRTC();
+  // The seat is ready on the server. Keep it while an embedded browser awaits
+  // a play gesture, even if its transport state still lags behind signaling.
+  if (session.startFallback) session.startHeartbeats();
+  session.playbackStep = "connect";
+  options.onProgress?.("connecting", "正在连接视频网络…");
+  await session.waitForConnection();
+  session.checkRTC();
+  session.report("transport");
+  session.playbackStep = "play";
+  options.onProgress?.("waiting-video", "视频网络已连接，正在等待画面…");
+  await session.waitForState(["track"], () => session.stream.getVideoTracks().length > 0,
+    8_000, new Error("视频网络已连接，但未收到视频轨道。"));
 }
 
 // Only a fixed set of transport/media facts may cross the playback diagnostic
@@ -201,13 +318,31 @@ function bounded(operation, milliseconds) {
   return Promise.race([operation, deadline]).finally(() => clearTimeout(timer));
 }
 
+async function unlessAborted(operation, signal) {
+  if (!signal) return operation;
+  let cancel;
+  const cancelled = new Promise((_, reject) => {
+    cancel = () => reject(signal.reason ?? abortError());
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+  });
+  try {
+    return await Promise.race([operation, cancelled]);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
 // One browser connection owns its tracks, server lease and shutdown listeners.
 class MediaSession {
-  constructor(stream, { onEnd, signal }) {
+  constructor(stream, { onEnd, signal, lastAttempt = false }) {
     this.stream = stream;
     this.onEnd = onEnd;
+    this.lastAttempt = lastAttempt;
     this.controller = new AbortController();
     this.signal = this.controller.signal;
+    this.rtc = new AbortController();
+    this.path = "webrtc";
     this.listeners = [];
     this.stop = () => this.close();
     this.listen(window, "pagehide", this.stop);
@@ -225,21 +360,103 @@ class MediaSession {
     if (this.signal.aborted) throw this.endReason;
   }
 
-  async createConnection(iceServers) {
-    if (!Array.isArray(iceServers)) {
-      ({ iceServers } = await request("/api/ice", { signal: this.signal }));
-    }
+  checkRTC() {
     this.checkOpen();
+    if (this.rtc.signal.aborted) throw abortError();
+  }
+
+  startViewerClock(startedAt, { signal, onProgress }) {
+    // An automatic SFU retry in the same view is still the original click.
+    const previous = signal && startupByView.get(signal);
+    this.startup = previous?.startedAt === startedAt ? previous : { startedAt, shown: false };
+    if (signal) startupByView.set(signal, this.startup);
+    if (this.signal.aborted || this.startup.shown) return;
+    const elapsed = performance.now() - startedAt;
+    this.frameTimer = setTimeout(() => {
+      this.frameDue = true;
+      if (this.recoverStartup) this.recoverStartup();
+      else if (!this.token) onProgress?.("authorizing", "正在验证口令，验证通过后会尝试可用的播放线路。");
+    }, Math.max(0, FALLBACK_AFTER_MS - elapsed));
+    this.startupTimer = setTimeout(() => this.checkStartupDeadline(true), Math.max(0, FIRST_FRAME_DEADLINE_MS - elapsed));
+  }
+
+  checkStartupDeadline(timerFired = false) {
+    const startup = this.startup;
+    if (startup.shown || startup.reported || this.signal.aborted) return;
+    if (!startup.deadline && (timerFired || performance.now() - startup.startedAt >= FIRST_FRAME_DEADLINE_MS)) {
+      startup.deadline = { path: this.path === "https" ? "https" : "webrtc", step: this.playbackStep || "configure",
+        reason: this.needsPlay ? "needs_play" : "first_frame_timeout" };
+    }
+    if (startup.deadline && this.token && this.playbackStep) {
+      const { path, step, reason } = startup.deadline;
+      startup.reported = true;
+      startup.delivery = this.report("startup-timeout", path, reason, step);
+    }
+  }
+
+  enableFallback(mime, options) {
+    this.fallbackReady = new Promise((resolve, reject) => {
+      this.startFallback = reason => {
+        if (this.signal.aborted || this.path !== "webrtc") return;
+        this.path = "switching";
+        this.report("failure", "webrtc", reason);
+        this.closeRTC();
+        options.onProgress?.("fallback", "正在切换到 HTTPS 备用线路…");
+        this.call("fallback", { reason, step: this.playbackStep }).then(result => {
+          this.checkOpen();
+          if (result.ok !== true || result.fallbackMime !== mime) throw new Error("备用线路的视频格式不可用。");
+          this.path = "https";
+          this.playbackStep = "play";
+          this.renderedFrame = this.needsPlay = false;
+          this.report("path-switch", "https", reason);
+          options.onFallback({ url: this.channelPath, token: this.token, mime, signal: this.signal }, reason);
+        }).then(resolve, error => {
+          if (this.path === "switching" && !this.signal.aborted && error.name !== "AbortError" &&
+              ![401, 403, 404, 410].includes(error.status)) {
+            this.report("unavailable", "webrtc", "fallback_setup_failed");
+          }
+          if (this.active) {
+            const code = error.code === "CHANNEL_GONE" ? "channel_closed" :
+              [401, 403].includes(error.status) ? "seat_expired" : "connection_lost";
+            this.close(error, code);
+          }
+          reject(error);
+        });
+      };
+    });
+  }
+
+  transportError(message, reason = "ice_failed") {
+    const error = new Error(message);
+    if (this.playbackStep) {
+      error.code = "MEDIA_TRANSPORT_FAILED";
+      error.transportReason = reason;
+    }
+    return error;
+  }
+
+  transportFailed(message, reason) {
+    if (this.startFallback) this.startFallback(reason);
+    else this.close(this.transportError(message, reason));
+  }
+
+  async createConnection(iceServers, routeProbe) {
+    if (!Array.isArray(iceServers)) {
+      ({ iceServers } = await request("/api/ice", { signal: this.rtc.signal }));
+    }
+    this.checkRTC();
     this.hasRelay = iceServers.some(server => [].concat(server.urls || []).some(url => /^turns?:/i.test(url)));
-    this.pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
-    const changed = () => {
-      const states = [this.pc.connectionState, this.pc.iceConnectionState];
+    this.pc = routeProbe?.take(iceServers) ?? new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
+    const changed = event => {
+      if (this.rtc.signal.aborted) return;
+      const states = [this.pc.connectionState, this.pc.iceConnectionState, event.target?.state];
       if (states.includes("failed")) {
-        this.close(new Error("媒体网络连接失败，请重新连接。"));
+        this.transportFailed("媒体网络连接失败，请重新连接。", "ice_failed");
       } else if (states.includes("disconnected")) {
         // Brief network changes may recover on the existing transport.
         if (!this.disconnectTimer) {
-          this.disconnectTimer = setTimeout(() => this.close(new Error("媒体连接已中断。")), 12_000);
+          this.disconnectTimer = setTimeout(() => this.transportFailed("媒体连接已中断。", "disconnected"),
+            this.startFallback ? 5_000 : 12_000);
         }
       } else {
         clearTimeout(this.disconnectTimer);
@@ -248,14 +465,20 @@ class MediaSession {
     };
     this.listen(this.pc, "connectionstatechange", changed);
     this.listen(this.pc, "iceconnectionstatechange", changed);
+    if (this.playbackStep) this.listen(this.pc, "track", ({ receiver }) => {
+      if (receiver?.transport) this.listen(receiver.transport, "statechange", changed);
+    });
     return this.pc;
   }
 
   watchVideo(track, message) {
-    this.listen(track, "ended", () => this.close(new Error(message), "track_ended"));
+    this.listen(track, "ended", () => {
+      if (!this.rtc.signal.aborted) this.close(new Error(message), "track_ended");
+    });
   }
 
   async localDescription(description) {
+    this.checkRTC();
     await this.pc.setLocalDescription(description);
     // Signaling is non-trickle: a host candidate cannot stand in for a TURN/TLS
     // allocation. Wait to completion, bounded so an unreachable relay cannot block
@@ -263,7 +486,10 @@ class MediaSession {
     await this.waitForState(["icegatheringstatechange"], () => this.pc.iceGatheringState === "complete",
       this.hasRelay ? 10_000 : 3_000);
     const { type, sdp } = this.pc.localDescription;
-    if (this.playbackStep && !/^a=candidate:/m.test(sdp)) throw new Error("未找到可用的媒体网络线路，请检查网络后重试。");
+    if (this.playbackStep && !/^a=candidate:/m.test(sdp)) {
+      const message = "未找到可用的媒体网络线路，请检查网络后重试。";
+      throw this.startFallback ? this.transportError(message, "no_candidates") : new Error(message);
+    }
     return { type, sdp };
   }
 
@@ -272,7 +498,8 @@ class MediaSession {
     const ready = async () => {
       const dtls = (pc.getReceivers?.() ?? []).map(receiver => receiver.transport?.state).filter(Boolean);
       const states = [pc.connectionState, pc.iceConnectionState, ...dtls];
-      if (states.includes("failed") || states.includes("closed")) throw new Error("媒体安全连接未能建立。");
+      if (states.includes("failed")) throw this.transportError("媒体安全连接未能建立。");
+      if (states.includes("closed")) throw new Error("媒体安全连接未能建立。");
       if (states.includes("disconnected")) return false;
       if (this.renderedFrame) return true;
       if (pc.connectionState === "connected") return true;
@@ -284,11 +511,11 @@ class MediaSession {
       return (await playbackFacts(pc).catch(() => ({}))).received === true;
     };
     await this.waitForState(["connectionstatechange", "iceconnectionstatechange"], ready,
-      25_000, "视频网络连接超时，请切换网络后重试。", 1_000);
+      this.startFallback ? undefined : 25_000, this.transportError("视频网络连接超时，请切换网络后重试。"), 1_000);
   }
 
-  waitForState(events, isReady, timeout, timeoutMessage, pollInterval) {
-    this.checkOpen();
+  waitForState(events, isReady, timeout, timeoutError, pollInterval) {
+    this.checkRTC();
     return new Promise((resolve, reject) => {
       let finished = false;
       const finish = error => {
@@ -297,7 +524,7 @@ class MediaSession {
         clearTimeout(timer);
         clearInterval(poll);
         for (const event of events) this.pc.removeEventListener(event, check);
-        this.signal.removeEventListener("abort", abort);
+        this.rtc.signal.removeEventListener("abort", abort);
         if (error) reject(error);
         else resolve();
       };
@@ -305,11 +532,11 @@ class MediaSession {
         try { if (await isReady()) finish(); }
         catch (error) { finish(error); }
       };
-      const abort = () => finish(this.endReason);
-      const timer = setTimeout(() => finish(timeoutMessage && new Error(timeoutMessage)), timeout);
+      const abort = () => finish(this.endReason ?? abortError());
+      const timer = timeout && setTimeout(() => finish(timeoutError), timeout);
       const poll = pollInterval && setInterval(check, pollInterval);
       for (const event of events) this.pc.addEventListener(event, check);
-      this.signal.addEventListener("abort", abort, { once: true });
+      this.rtc.signal.addEventListener("abort", abort, { once: true });
       check();
     });
   }
@@ -328,18 +555,43 @@ class MediaSession {
     return result;
   }
 
-  call(operation, body) {
-    return request(`${this.channelPath}/${operation}`, { token: this.token, body, signal: this.signal });
+  call(operation, body, signal = this.signal) {
+    return request(`${this.channelPath}/${operation}`, { token: this.token, body, signal });
   }
 
-  startHeartbeats() {
+  watchDemand(updateDemand) {
+    const poll = async () => {
+      let delay = 0;
+      const known = this.fallbackDemand === true;
+      try {
+        const state = await request(`${this.channelPath}/demand`, {
+          body: { known }, token: this.token, signal: this.signal, timeoutMs: 25_000,
+        });
+        if (typeof state.fallbackDemand !== "boolean") throw new Error("Invalid demand response");
+        this.watchingDemand = true;
+        updateDemand(state);
+        if (known === state.fallbackDemand) delay = 200;
+      } catch (error) {
+        // Ordinary lease heartbeats still carry demand during a watch outage.
+        this.watchingDemand = false;
+        if ([401, 403, 404, 405, 410].includes(error.status)) return;
+        delay = 1_000;
+      }
+      if (!this.signal.aborted) this.demandTimer = setTimeout(poll, delay);
+    };
+    this.watchingDemand = true;
+    poll();
+  }
+
+  startHeartbeats(interval = 8_000, onHeartbeat) {
     this.checkOpen();
-    this.active = true;
+    if (this.heartbeatTimer) return;
     let lastSuccess = Date.now();
     const refresh = async () => {
       try {
-        await this.call("heartbeat", {});
+        const state = await this.call("heartbeat", {});
         lastSuccess = Date.now();
+        onHeartbeat?.(state);
       } catch (error) {
         if (this.signal.aborted) return;
         if ([404, 410].includes(error.status) && error.code === "CHANNEL_GONE") {
@@ -355,25 +607,32 @@ class MediaSession {
           return;
         }
       }
-      if (!this.signal.aborted) this.heartbeatTimer = setTimeout(refresh, 8_000);
+      if (!this.signal.aborted) this.heartbeatTimer = setTimeout(refresh, interval);
     };
-    this.heartbeatTimer = setTimeout(refresh, 8_000);
+    this.heartbeatTimer = setTimeout(refresh, interval);
   }
 
-  report(event) {
-    if (!this.playbackStep || !this.token || this.signal.aborted) return;
+  report(event, path = this.path, reason, step = this.playbackStep) {
+    if (!this.playbackStep || !this.token || this.signal.aborted || path === "switching") return;
     if (!this.reported) this.reported = new Set();
-    if (this.reported.has(event)) return;
-    this.reported.add(event);
-    const body = { event, step: this.playbackStep };
+    const key = path + "/" + event;
+    if (this.reported.has(key) && event !== "needs-play" && event !== "play-requested") return;
+    this.reported.add(key);
+    const body = { event, path, step, reason };
     const ice = this.pc?.iceConnectionState;
     const connection = this.pc?.connectionState;
-    if (["new", "checking", "connected", "completed", "failed", "disconnected", "closed"].includes(ice)) body.ice = ice;
-    if (["new", "connecting", "connected", "disconnected", "failed", "closed"].includes(connection)) body.connection = connection;
-    const delivery = playbackFacts(this.pc).catch(() => ({})).then(facts =>
+    if (path === "webrtc" && ["new", "checking", "connected", "completed", "failed", "disconnected", "closed"].includes(ice)) body.ice = ice;
+    if (path === "webrtc" && ["new", "connecting", "connected", "disconnected", "failed", "closed"].includes(connection)) body.connection = connection;
+    const stats = path === "webrtc" && event !== "unavailable" && event !== "startup-timeout";
+    const facts = playbackFacts(stats ? this.pc : null).catch(() => ({}));
+    const prior = event === "first-frame" && this.startup?.delivery;
+    const delivery = Promise.all([facts, prior ? bounded(prior, 600) : undefined]).then(([facts]) =>
       request(`${this.channelPath}/playback`, { token: this.token, body: { ...body, ...facts }, keepalive: true })
     ).catch(() => {});
-    if (event === "failure") this.failureDelivery = delivery;
+    if (event === "failure" || event === "unavailable" || event === "startup-timeout") {
+      this.failureDelivery = this.failureDelivery ? Promise.all([this.failureDelivery, delivery]) : delivery;
+    }
+    return delivery;
   }
 
   release() {
@@ -391,27 +650,55 @@ class MediaSession {
     return this.released;
   }
 
+  closeRTC() {
+    if (this.rtc.signal.aborted) return;
+    this.rtc.abort();
+    clearTimeout(this.frameTimer);
+    clearTimeout(this.disconnectTimer);
+    this.pc?.close();
+    for (const track of this.stream?.getTracks() ?? []) track.stop();
+  }
+
   close(error, reasonCode = "connection_lost") {
     if (this.signal.aborted) return this.released;
-    if (error && error.name !== "AbortError") this.report("failure");
+    // HTTPS media failures are reported by the player. A closed room or expired
+    // lease should not turn a working HTTPS stream into a critical decoder error.
+    if (error && error.name !== "AbortError" && this.path === "webrtc") {
+      if (this.lastAttempt && !this.startFallback && error.code === "MEDIA_TRANSPORT_FAILED") {
+        this.report("unavailable", "webrtc", "rtc_exhausted");
+      } else {
+        this.report("failure");
+      }
+    }
     this.endReason = error ?? abortError();
     this.controller.abort(this.endReason);
     for (const removeListener of this.listeners) removeListener();
     this.listeners.length = 0;
     clearTimeout(this.heartbeatTimer);
-    clearTimeout(this.disconnectTimer);
-    this.pc?.close();
-    for (const track of this.stream.getTracks()) track.stop();
+    clearTimeout(this.demandTimer);
+    clearTimeout(this.startupTimer);
+    this.closeRTC();
+    this.stopRecording?.();
     const released = this.release();
-    if (this.active && error) this.onEnd?.(error.message, reasonCode);
+    if (this.active && error) {
+      this.onEnd?.(error.message, error.code === "MEDIA_TRANSPORT_FAILED" ? "media_transport_failed" : reasonCode);
+    }
     return released;
   }
 
-  failSetup(error) {
+  async failSetup(error, { signal, onProgress } = {}) {
     // A stopped capture can make a pending WebRTC method reject with InvalidStateError.
     // Preserve the original reason so callers distinguish a cancellation from an outage.
     const cause = this.signal.aborted ? this.endReason : error;
-    this.close(cause);
+    const released = this.close(cause);
+    if (cause.code === "MEDIA_TRANSPORT_FAILED") {
+      if (!signal?.aborted) onProgress?.("releasing", "正在结束上一次媒体连接…");
+      // Navigation cancels this wait while the authenticated leave continues.
+      const confirmed = await unlessAborted(released, signal);
+      if (signal?.aborted) throw signal.reason ?? abortError();
+      // A second subscription must never use another seat while cleanup is uncertain.
+      if (!confirmed) throw new Error(cause.message, { cause });
+    }
     throw cause;
   }
 }

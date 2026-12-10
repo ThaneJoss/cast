@@ -1,9 +1,20 @@
 import { ACCESS_CODE_PATTERN, isAccessCode } from "./src/access-code.js";
 import { captureScreen, listRooms, publishScreen, watchRoom } from "./src/client/media.js";
+import { playSegments } from "./src/client/http-media.js";
+import { prepareReceiverRoute } from "./src/client/receiver-route.js";
 
 const app = document.getElementById("active-view");
 const landing = document.getElementById("home-view");
 let currentView;
+let routeProbe;
+
+function warmReceiverRoute() {
+  if (!routeProbe || routeProbe.expired) {
+    routeProbe?.stop();
+    routeProbe = prepareReceiverRoute();
+  }
+  return routeProbe;
+}
 
 function icon(name) {
   return `<svg class="icon" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
@@ -186,6 +197,7 @@ function broadcasting(room, signal) {
 }
 
 function receiver(message = "") {
+  warmReceiverRoute();
   const signal = startView();
   workspace("接收投屏", "选择发送者提供的通道，然后输入观看口令。", `
     <div class="notice" id="feedback" role="status" hidden></div>
@@ -259,7 +271,8 @@ function renderRooms(list, channels) {
   }
 }
 
-function joinForm(room, { error, codeToRetry } = {}) {
+function joinForm(room, { error, codeToRetry, startedAt } = {}) {
+  warmReceiverRoute();
   const signal = startView();
   workspace("加入通道", "输入发送端提供的观看口令。", `
     <form class="panel join-panel" method="post" novalidate><h2 id="join-name" dir="auto"></h2>
@@ -271,8 +284,10 @@ function joinForm(room, { error, codeToRetry } = {}) {
       <button type="button" class="action secondary" id="return-list">返回通道列表</button></div></form>
     <div class="viewer waiting expanded" id="viewer" role="region" aria-label="投屏播放器" tabindex="-1" hidden>
       <video class="viewer-screen" aria-label="实时投屏" playsinline></video>
-      <div class="viewer-message" role="status"><strong id="waiting-room" dir="auto"></strong><p id="connection-status"></p></div>
-      <div class="tools"><p class="fullscreen-help" id="fullscreen-help" role="status" hidden></p>
+      <div class="viewer-message" role="status"><strong id="waiting-room" dir="auto"></strong><p id="connection-status"></p>
+      <p id="incident-reference" hidden></p></div>
+      <div class="tools"><p id="playback-route" role="status" hidden>网页线路</p>
+      <p class="fullscreen-help" id="fullscreen-help" role="status" hidden></p>
       <div class="actions"><button class="action" id="play" hidden>${icon("play")}播放</button>
       <button class="action" id="retry-media" hidden>${icon("refresh")}重新连接</button>
       <button class="action" id="full" hidden>${icon("full")}<span>进入全屏</span></button>
@@ -287,6 +302,8 @@ function joinForm(room, { error, codeToRetry } = {}) {
   const video = viewer.querySelector("video");
   const message = viewer.querySelector(".viewer-message");
   const status = document.getElementById("connection-status");
+  const incident = document.getElementById("incident-reference");
+  const route = document.getElementById("playback-route");
   const full = document.getElementById("full");
   const fullscreenHelp = document.getElementById("fullscreen-help");
   const chromeReceiver = document.getElementById("chrome-receiver");
@@ -301,6 +318,9 @@ function joinForm(room, { error, codeToRetry } = {}) {
   const nativeFullscreen = typeof viewer.requestFullscreen === "function" && document.fullscreenEnabled !== false;
   let session;
   let reports;
+  let path = "webrtc";
+  let sourceGeneration = 0;
+  let stopSegments;
   let frameShown = false;
   let nativeFullscreenSeen = false;
   let userPlayNeeded = false;
@@ -309,7 +329,10 @@ function joinForm(room, { error, codeToRetry } = {}) {
   let quietTimer;
   let fullscreenTimer;
   let frameCallback;
+  let framePresented = false;
   let attemptedCode;
+  let autoRetried = false;
+  const repeatFailure = "重试后仍无法直连媒体服务器，请切换网络后重新连接。";
 
   function showControls() {
     viewer.classList.remove("quiet");
@@ -366,16 +389,33 @@ function joinForm(room, { error, codeToRetry } = {}) {
     viewer.classList.remove("waiting");
     message.hidden = play.hidden = retry.hidden = true;
     full.hidden = false;
+    route.hidden = path !== "https";
     updateFullscreenControl();
-    reports?.reportFirstFrame();
+    reports?.reportFirstFrame(path);
     chromeReceiver.hidden = !embeddedAndroid;
     if (!nativeFullscreen) explainFullscreen();
-    else if (navigator.userActivation?.isActive) enterNativeFullscreen();
+    else if (document.fullscreenElement !== viewer && navigator.userActivation?.isActive) enterNativeFullscreen();
+  }
+
+  function observeFrame() {
+    if (frameShown || failed || signal.aborted || (!video.srcObject && !video.getAttribute("src"))) return;
+    if (framePresented || typeof video.requestVideoFrameCallback !== "function") {
+      if (framePresented || video.currentTime > 0 || video.webkitDecodedFrameCount > 0) firstFrame();
+      return;
+    }
+    if (frameCallback !== undefined) return;
+    const generation = sourceGeneration;
+    frameCallback = video.requestVideoFrameCallback(() => {
+      if (generation !== sourceGeneration) return;
+      frameCallback = undefined;
+      framePresented = true;
+      firstFrame();
+    });
   }
 
   function waitForFrame() {
     clearTimeout(noFrameTimer);
-    if (!session || frameShown || failed || !play.hidden) return;
+    if (path === "https" || !session || frameShown || failed || !play.hidden) return;
     noFrameTimer = setTimeout(() => {
       if (signal.aborted || frameShown || failed || !play.hidden) return;
       reports?.reportNoFrame();
@@ -385,22 +425,25 @@ function joinForm(room, { error, codeToRetry } = {}) {
   }
 
   async function startVideo() {
+    const generation = sourceGeneration;
     play.hidden = true;
-    status.textContent = "正在等待投屏画面…";
+    status.textContent = path === "https" ? "正在通过网页线路接收画面…" : "正在等待投屏画面…";
     waitForFrame();
     try {
       await video.play();
-      firstFrame();
+      if (generation === sourceGeneration) observeFrame();
     } catch (cause) {
-      if (signal.aborted || failed || frameShown) return;
+      if (signal.aborted || failed || frameShown || generation !== sourceGeneration) return;
       clearTimeout(noFrameTimer);
       if (cause.name === "NotAllowedError") {
         if (!userPlayNeeded) {
           userPlayNeeded = true;
-          reports?.reportNeedsPlay();
+          reports?.reportNeedsPlay(path);
         }
         status.textContent = "浏览器需要你确认播放。";
         play.hidden = false;
+      } else if (path === "https") {
+        fallbackFailed("decode");
       } else {
         status.textContent = "浏览器无法播放这个视频流，请重新连接。";
         retry.hidden = false;
@@ -409,53 +452,127 @@ function joinForm(room, { error, codeToRetry } = {}) {
   }
 
   function attachStream(stream) {
-    if (signal.aborted || video.srcObject === stream) return;
+    if (signal.aborted || failed || path !== "webrtc" || video.srcObject === stream) return;
+    sourceGeneration++;
     viewer.classList.add("has-stream");
     video.srcObject = stream;
-    if (typeof video.requestVideoFrameCallback === "function") {
-      frameCallback = video.requestVideoFrameCallback(firstFrame);
-    }
+    observeFrame();
     startVideo();
+  }
+
+  function fallbackFailed(reason) {
+    if (signal.aborted || failed || path !== "https") return;
+    reports?.reportFallbackFailure(reason);
+    showFailure(reason === "decode"
+      ? "浏览器无法播放网页线路的视频。可以重新连接，或用 Chrome 打开。"
+      : "网页线路未能继续接收画面。请确认发送端仍在投屏，然后重新连接。");
+    if (android) chromeReceiver.hidden = false;
+    session?.stop();
+  }
+
+  function attachFallback(options) {
+    if (signal.aborted || failed) return;
+    resetPlayer();
+    path = "https";
+    userPlayNeeded = false;
+    const generation = sourceGeneration;
+    progress("https", "正在通过网页线路接收画面…");
+    try {
+      stopSegments = playSegments(video, options, {
+        onFailure(reason) {
+          if (generation === sourceGeneration) fallbackFailed(reason);
+        },
+        onEnded() {
+          if (generation === sourceGeneration && !signal.aborted) receiver("投屏已结束。");
+        },
+        onDecoderStall() {
+          if (generation === sourceGeneration) reports?.reportDecoderStall(true);
+        },
+        onDecoderResume() {
+          if (generation === sourceGeneration) reports?.reportDecoderStall(false);
+        },
+      });
+      viewer.classList.add("has-stream");
+      observeFrame();
+      startVideo();
+    } catch {
+      fallbackFailed("decode");
+    }
   }
 
   function progress(stage, description) {
     if (signal.aborted || failed || frameShown || !play.hidden || !retry.hidden) return;
     status.dataset.stage = stage;
-    status.textContent = description;
+    status.textContent = autoRetried && stage === "authorizing" ? "正在重新加入通道，建立新的媒体连接…" : description;
   }
 
   function receiveReporters(authorized) {
     if (reports || signal.aborted) return;
     reports = authorized;
-    if (frameShown) reports.reportFirstFrame();
-    if (userPlayNeeded) reports.reportNeedsPlay();
+    if (frameShown) reports.reportFirstFrame(path);
+    if (userPlayNeeded) reports.reportNeedsPlay(path);
     if (nativeFullscreenSeen) reports.reportFullscreen();
+  }
+
+  function resetPlayer() {
+    sourceGeneration++;
+    stopSegments?.();
+    stopSegments = undefined;
+    frameShown = false;
+    clearTimeout(noFrameTimer);
+    clearTimeout(quietTimer);
+    clearFullscreenRequest();
+    if (frameCallback !== undefined) video.cancelVideoFrameCallback(frameCallback);
+    frameCallback = undefined;
+    framePresented = false;
+    video.srcObject = null;
+    viewer.classList.remove("has-stream", "quiet");
+    viewer.classList.add("waiting");
+    message.hidden = false;
+    incident.hidden = true;
+    route.hidden = play.hidden = retry.hidden = full.hidden = fullscreenHelp.hidden = chromeReceiver.hidden = true;
+  }
+
+  async function reconnect(released) {
+    // Keeping the player mounted preserves a fullscreen grant across SFU sessions.
+    if (frameShown) startedAt = performance.now();
+    resetPlayer();
+    progress("releasing", "正在结束上一次媒体连接…");
+    if (!await released || signal.aborted) return false;
+    autoRetried = true;
+    session = reports = undefined;
+    path = "webrtc";
+    userPlayNeeded = false;
+    nativeFullscreenSeen = document.fullscreenElement === viewer;
+    await connect(attemptedCode);
+    return true;
   }
 
   function showFailure(reason) {
     failed = true;
-    frameShown = false;
-    clearFullscreenRequest();
-    fullscreenHelp.hidden = chromeReceiver.hidden = true;
-    clearTimeout(quietTimer);
-    clearTimeout(noFrameTimer);
-    video.srcObject = null;
-    viewer.classList.remove("has-stream", "quiet");
-    viewer.classList.add("waiting", "expanded");
+    resetPlayer();
+    viewer.classList.add("expanded");
     releaseNativeFullscreen();
-    message.hidden = retry.hidden = false;
-    full.hidden = play.hidden = true;
+    retry.hidden = false;
     status.textContent = reason;
+    if (reports?.diagnosticId) {
+      incident.textContent = "排查编号 " + reports.diagnosticId;
+      incident.hidden = false;
+    }
     retry.focus({ preventScroll: true });
   }
 
   async function sessionEnded(reason, code) {
-    if (signal.aborted) return;
+    if (signal.aborted || failed) return;
     if (code === "channel_closed") {
       receiver(reason);
       return;
     }
-    showFailure(reason);
+    if (code === "media_transport_failed" && !autoRetried && session) {
+      const retried = await reconnect(session.stop());
+      if (retried || signal.aborted) return;
+    }
+    showFailure(autoRetried && code === "media_transport_failed" ? repeatFailure : reason);
     try {
       const channels = await listRooms({ signal });
       if (!signal.aborted && !channels.some(channel => channel.id === room.id)) receiver("投屏已结束。");
@@ -465,6 +582,7 @@ function joinForm(room, { error, codeToRetry } = {}) {
   }
 
   async function connect(code) {
+    startedAt ??= performance.now();
     attemptedCode = code;
     field.value = "";
     form.hidden = true;
@@ -473,14 +591,20 @@ function joinForm(room, { error, codeToRetry } = {}) {
     progress("joining", "正在加入通道…");
     try {
       session = await watchRoom(room.id, code, {
-        signal, onAuthorized: receiveReporters, onStream: attachStream, onProgress: progress, onEnd: sessionEnded,
+        signal, startedAt, routeProbe: warmReceiverRoute(), lastAttempt: autoRetried,
+        onAuthorized: receiveReporters, onStream: attachStream, onFallback: attachFallback,
+        onProgress: progress, onEnd: sessionEnded,
       });
-      if (signal.aborted || failed) return;
+      if (signal.aborted || failed) { session.stop(); return; }
       receiveReporters(session);
-      attachStream(session.stream);
+      if (session.transport === "webrtc") attachStream(session.stream);
       if (!frameShown) waitForFrame();
     } catch (cause) {
-      if (signal.aborted) return;
+      if (signal.aborted || retry.disabled) return;
+      if (cause.code === "MEDIA_TRANSPORT_FAILED" && !autoRetried) {
+        // watchRoom releases its old SFU seat before allowing this retry.
+        return reconnect(true);
+      }
       if (cause.code === "BAD_PASSWORD") {
         joinForm(room, { error: cause });
         return;
@@ -489,7 +613,9 @@ function joinForm(room, { error, codeToRetry } = {}) {
         receiver("投屏已结束。");
         return;
       }
-      showFailure(messageFor(cause, "建立媒体连接失败，请重新连接。"));
+      showFailure(autoRetried && cause.code === "MEDIA_TRANSPORT_FAILED"
+        ? repeatFailure
+        : messageFor(cause, "建立媒体连接失败，请重新连接。"));
     }
   }
 
@@ -499,7 +625,7 @@ function joinForm(room, { error, codeToRetry } = {}) {
     showControls();
   });
   viewer.addEventListener("keydown", showControls);
-  for (const event of ["loadeddata", "playing", "timeupdate", "resize"]) video.addEventListener(event, firstFrame);
+  for (const event of ["loadeddata", "playing", "timeupdate", "resize"]) video.addEventListener(event, observeFrame);
   function onKeyDown(event) {
     // Tab can enter the toolbar from outside the viewer.
     viewer.classList.remove("pointer-controls");
@@ -541,6 +667,7 @@ function joinForm(room, { error, codeToRetry } = {}) {
     clearTimeout(quietTimer);
     clearTimeout(noFrameTimer);
     if (frameCallback !== undefined) video.cancelVideoFrameCallback(frameCallback);
+    stopSegments?.();
     video.srcObject = null;
   }, { once: true });
   document.getElementById("return-list").onclick = () => receiver();
@@ -555,12 +682,19 @@ function joinForm(room, { error, codeToRetry } = {}) {
       updateFullscreenControl();
     }
   };
-  play.onclick = startVideo;
+  play.onclick = () => {
+    userPlayNeeded = false;
+    reports?.reportPlayRequested(path);
+    startVideo();
+  };
   retry.onclick = async () => {
+    const retryStartedAt = performance.now();
     retry.disabled = true;
     status.textContent = "正在重新连接…";
-    await session?.stop();
-    if (!signal.aborted) joinForm(room, { codeToRetry: attemptedCode });
+    // A playback error can offer a retry while watchRoom is still negotiating.
+    const stop = session?.stop ?? reports?.stop;
+    await stop?.();
+    if (!signal.aborted) joinForm(room, { codeToRetry: attemptedCode, startedAt: retryStartedAt });
   };
   field.oninput = () => {
     field.removeAttribute("aria-invalid");
@@ -594,9 +728,13 @@ function joinForm(room, { error, codeToRetry } = {}) {
 
 function navigate() {
   switch (location.hash) {
-    case "#send": sender(); break;
+    case "#send":
+      routeProbe?.stop();
+      routeProbe = undefined;
+      sender();
+      break;
     case "#receive": receiver(); break;
-    default: home();
+    default: warmReceiverRoute(); home();
   }
 }
 
@@ -606,7 +744,9 @@ window.addEventListener("hashchange", () => {
   view.querySelector("h1").focus({ preventScroll: true });
   window.scrollTo(0, 0);
 });
-window.addEventListener("pagehide", () => currentView?.abort());
+window.addEventListener("pagehide", () => { routeProbe?.stop(); currentView?.abort(); });
+window.addEventListener("offline", () => routeProbe?.stop());
+window.addEventListener("online", () => { if (location.hash !== "#send") warmReceiverRoute(); });
 window.addEventListener("pageshow", event => { if (event.persisted) navigate(); });
 navigate();
 document.documentElement.dataset.appReady = "true";
